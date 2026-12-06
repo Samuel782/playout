@@ -63,7 +63,7 @@ pub fn health_check(frames: u64) -> anyhow::Result<HealthReport> {
         match msg.view() {
             gst::MessageView::Eos(_) => break Ok(()),
             gst::MessageView::Error(e) => {
-                break Err(anyhow::anyhow!("{} ({:?})", e.error(), e.debug()));
+                break Err(anyhow::anyhow!(crate::bus::text(&e.error(), e.debug())));
             }
             _ => {}
         }

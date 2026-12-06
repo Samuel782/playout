@@ -14,6 +14,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use playout_core::config::OutputFormat;
 
+use crate::lock;
 use crate::output::{Output, OutputSink, ProgramStats, SinkStats};
 use crate::player::{Player, PlayerMsg};
 
@@ -59,12 +60,19 @@ struct Clip {
     end_action: EndAction,
 }
 
-#[derive(Default)]
 struct State {
     current: Option<Clip>,
     cued: Option<Clip>,
     paused: bool,
     black: bool,
+}
+
+impl State {
+    /// Nasconde il program. Unico punto in cui si va in nero, così `black` resta vero.
+    fn cut_to_black(&mut self, output: &Output) {
+        output.set_program_visible(false);
+        self.black = true;
+    }
 }
 
 struct Inner {
@@ -86,16 +94,19 @@ impl Channel {
         crate::init()?;
         let output = Output::new(format, &sink)?;
         let (events, rx) = channel();
+        let mut state = State {
+            current: None,
+            cued: None,
+            paused: false,
+            black: false,
+        };
+        state.cut_to_black(&output);
         let inner = Arc::new(Inner {
             format,
             output,
-            state: Mutex::new(State {
-                black: true,
-                ..State::default()
-            }),
+            state: Mutex::new(state),
             events,
         });
-        inner.output.set_program_visible(false);
         Ok((Self { inner }, rx))
     }
 
@@ -129,21 +140,21 @@ impl Channel {
         })?;
         let event = Event::Cued {
             path: player.path.clone(),
-            duration: player.duration(),
+            duration: player.timing().duration(),
         };
-        let old = self.lock().cued.replace(Clip { player, end_action });
+        let old = self.inner.lock().cued.replace(Clip { player, end_action });
         drop(old);
-        self.emit(event);
+        self.inner.emit(event);
         Ok(())
     }
 
     /// Manda in onda la clip pronta, con un taglio.
     pub fn take(&self) -> Result<()> {
-        let mut st = self.lock();
+        let mut st = self.inner.lock();
         let clip = st.cued.take().context("nessuna clip pronta")?;
         clip.player.play()?;
         let out = &self.inner.output;
-        out.set_producer(&clip.player.producer, clip.player.pipeline());
+        out.set_producer(clip.player.pipeline());
         out.reset_program_stats();
         // Se eravamo in nero, si scopre il program solo al primo frame nuovo: così non
         // riappare per un attimo l'ultimo frame della clip precedente.
@@ -154,13 +165,13 @@ impl Channel {
         st.black = false;
         drop(st);
         drop(old);
-        self.emit(Event::Taken { path });
+        self.inner.emit(Event::Taken { path });
         Ok(())
     }
 
     /// Riprende la clip in onda dopo una pausa o un nero.
     pub fn resume(&self) -> Result<()> {
-        let mut st = self.lock();
+        let mut st = self.inner.lock();
         let clip = st.current.as_ref().context("nessuna clip in onda")?;
         clip.player.play()?;
         self.inner.output.reset_program_stats();
@@ -172,7 +183,7 @@ impl Channel {
 
     /// Mette in pausa la clip in onda: in uscita resta il frame corrente.
     pub fn pause(&self) -> Result<()> {
-        let mut st = self.lock();
+        let mut st = self.inner.lock();
         st.current
             .as_ref()
             .context("nessuna clip in onda")?
@@ -184,7 +195,8 @@ impl Channel {
 
     /// Salta a una posizione della clip in onda.
     pub fn seek(&self, position: Duration) -> Result<()> {
-        self.lock()
+        self.inner
+            .lock()
             .current
             .as_ref()
             .context("nessuna clip in onda")?
@@ -194,38 +206,47 @@ impl Channel {
 
     /// Va in nero e mette in pausa la clip in onda, che resta caricata.
     pub fn black(&self) -> Result<()> {
-        let mut st = self.lock();
-        self.inner.output.set_program_visible(false);
+        let mut st = self.inner.lock();
+        st.cut_to_black(&self.inner.output);
         if let Some(clip) = &st.current {
             clip.player.pause()?;
             st.paused = true;
         }
-        st.black = true;
         Ok(())
     }
 
     /// Toglie la clip in onda e va in nero.
     pub fn stop(&self) {
-        let mut st = self.lock();
-        self.inner.output.set_program_visible(false);
+        let mut st = self.inner.lock();
+        st.cut_to_black(&self.inner.output);
         let old = st.current.take();
         st.paused = false;
-        st.black = true;
         drop(st);
         drop(old);
     }
 
+    /// C'è una clip pronta per il take?
+    pub fn has_cued(&self) -> bool {
+        self.inner.lock().cued.is_some()
+    }
+
     pub fn status(&self) -> Status {
-        let st = self.lock();
-        let current = st.current.as_ref().map(|c| &c.player);
-        Status {
-            on_air: current.map(|p| p.path.clone()),
+        let st = self.inner.lock();
+        let timing = st.current.as_ref().map(|c| c.player.timing().clone());
+        let mut status = Status {
+            on_air: st.current.as_ref().map(|c| c.player.path.clone()),
             cued: st.cued.as_ref().map(|c| c.player.path.clone()),
-            position: current.and_then(Player::position),
-            duration: current.and_then(Player::duration),
             paused: st.paused,
             black: st.black,
+            ..Status::default()
+        };
+        drop(st);
+        // Le query passano dalla pipeline: fuori dal lock, per non bloccare il canale.
+        if let Some(t) = timing {
+            status.position = t.position();
+            status.duration = t.duration();
         }
+        status
     }
 
     /// Frame mostrati e scartati dal sink da quando l'uscita è partita.
@@ -237,20 +258,11 @@ impl Channel {
     pub fn program_stats(&self) -> ProgramStats {
         self.inner.output.program_stats()
     }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.inner.lock()
-    }
-
-    fn emit(&self, event: Event) {
-        self.inner.emit(event);
-    }
 }
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
-        // Un panic con il lock preso non deve fermare l'uscita.
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.state)
     }
 
     fn emit(&self, event: Event) {
@@ -267,8 +279,7 @@ fn on_player_msg(inner: &Inner, id: u64, msg: PlayerMsg) {
             let clip = st.current.as_ref().expect("controllato sopra");
             let (path, action) = (clip.player.path.clone(), clip.end_action);
             if action == EndAction::Black {
-                inner.output.set_program_visible(false);
-                st.black = true;
+                st.cut_to_black(&inner.output);
             }
             drop(st);
             inner.emit(Event::Ended { path, action });
@@ -277,20 +288,18 @@ fn on_player_msg(inner: &Inner, id: u64, msg: PlayerMsg) {
         PlayerMsg::Error(message) if is_current || is_cued => {
             tracing::error!(clip = id, "{message}");
             let removed = if is_current {
-                inner.output.set_program_visible(false);
-                st.black = true;
+                st.cut_to_black(&inner.output);
                 st.paused = false;
                 st.current.take()
             } else {
                 st.cued.take()
             };
             drop(st);
-            if let Some(clip) = removed {
-                inner.emit(Event::Error {
-                    path: clip.player.path.clone(),
-                    message,
-                });
-            }
+            let clip = removed.expect("controllato sopra");
+            inner.emit(Event::Error {
+                path: clip.player.path.clone(),
+                message,
+            });
         }
         // Errore durante l'apertura: `cue` lo restituisce già al chiamante.
         PlayerMsg::Error(message) => tracing::warn!(clip = id, "{message}"),

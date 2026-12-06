@@ -36,23 +36,11 @@ enum Command {
         files: Vec<PathBuf>,
     },
     /// Apre l'uscita fullscreen e legge i comandi dal terminale (`help` per l'elenco).
-    Run {
-        /// Schermo di uscita (numero da `playout screens`); default lo schermo principale.
-        #[arg(long)]
-        screen: Option<usize>,
-        /// Finestra normale invece del fullscreen (per le prove).
-        #[arg(long)]
-        windowed: bool,
-        /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
-        #[arg(long, value_parser = parse_format)]
-        format: Option<OutputFormat>,
-        /// Clip da preparare subito.
-        file: Option<PathBuf>,
-    },
+    Run(run::RunArgs),
 }
 
 /// `1080p50` → 1920x1080 @ 50. Solo formati 16:9.
-fn parse_format(s: &str) -> anyhow::Result<OutputFormat> {
+pub(crate) fn parse_format(s: &str) -> anyhow::Result<OutputFormat> {
     let (h, fps) = s
         .split_once('p')
         .context("formato atteso come <altezza>p<fps>, es. 1080p50")?;
@@ -85,17 +73,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Bench { format, files } => run::bench(format.unwrap_or(config.output), &files),
-        Command::Run {
-            screen,
-            windowed,
-            format,
-            file,
-        } => run::run(run::RunArgs {
-            format: format.unwrap_or(config.output),
-            screen,
-            windowed,
-            file,
-        }),
+        Command::Run(args) => run::run(args, config.output),
     }
 }
 

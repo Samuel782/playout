@@ -14,6 +14,8 @@ mod health;
 mod output;
 mod player;
 
+use std::sync::{Mutex, MutexGuard};
+
 use anyhow::Context;
 use gstreamer as gst;
 
@@ -30,4 +32,10 @@ pub fn init() -> anyhow::Result<()> {
 /// Versione di GStreamer caricata a runtime, es. "GStreamer 1.28.9".
 pub fn gstreamer_version() -> String {
     gst::version_string().to_string()
+}
+
+/// Prende un lock anche se un altro thread è andato in panic tenendolo: un panic non deve
+/// fermare l'uscita.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }

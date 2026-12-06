@@ -14,15 +14,19 @@ use tao::event::{Event as WinEvent, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
 use tao::window::{Fullscreen, Window, WindowBuilder};
 
+#[derive(clap::Args)]
 pub struct RunArgs {
-    pub format: OutputFormat,
-    pub screen: Option<usize>,
-    pub windowed: bool,
-    pub file: Option<PathBuf>,
-}
-
-enum UserEvent {
-    Quit,
+    /// Schermo di uscita (numero da `playout screens`); default lo schermo principale.
+    #[arg(long)]
+    screen: Option<usize>,
+    /// Finestra normale invece del fullscreen (per le prove).
+    #[arg(long)]
+    windowed: bool,
+    /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
+    #[arg(long, value_parser = crate::parse_format)]
+    format: Option<OutputFormat>,
+    /// Clip da preparare subito.
+    file: Option<PathBuf>,
 }
 
 const HELP: &str = "\
@@ -112,23 +116,21 @@ fn file_name(p: &Path) -> String {
     )
 }
 
-pub fn run(args: RunArgs) -> Result<()> {
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+pub fn run(args: RunArgs, default_format: OutputFormat) -> Result<()> {
+    // L'evento utente `()` chiede l'uscita dal loop.
+    let event_loop = EventLoopBuilder::<()>::with_user_event().build();
     let window = build_window(&event_loop, &args)?;
 
-    let (channel, events) = Channel::new(args.format, OutputSink::Window)?;
+    let format = args.format.unwrap_or(default_format);
+    let (channel, events) = Channel::new(format, OutputSink::Window)?;
     // SAFETY: la finestra vive fino alla fine del loop, e il canale viene chiuso prima.
     unsafe { channel.set_window_handle(native_handle(&window)?)? };
     channel.start()?;
 
-    let o = args.format;
     println!(
         "Uscita {}x{} @ {} fps. Scrivi `help` per i comandi.",
-        o.width, o.height, o.fps
+        format.width, format.height, format.fps
     );
-    if let Some(file) = &args.file {
-        report(channel.cue(file, EndAction::Hold));
-    }
 
     std::thread::spawn(move || {
         for ev in events {
@@ -138,7 +140,14 @@ pub fn run(args: RunArgs) -> Result<()> {
 
     let proxy = event_loop.create_proxy();
     let input = channel.clone();
+    let first = args.file;
     std::thread::spawn(move || {
+        // Il primo cue qui e non sul main thread: il preroll non deve bloccare la finestra.
+        if let Some(file) = first
+            && let Err(e) = input.cue(&file, EndAction::Hold)
+        {
+            eprintln!("! {e:#}");
+        }
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             match execute(&input, line.trim()) {
@@ -147,7 +156,7 @@ pub fn run(args: RunArgs) -> Result<()> {
                 Err(e) => eprintln!("! {e:#}"),
             }
         }
-        let _ = proxy.send_event(UserEvent::Quit);
+        let _ = proxy.send_event(());
     });
 
     let mut channel = Some(channel);
@@ -155,7 +164,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         *flow = ControlFlow::Wait;
         let quit = matches!(
             event,
-            WinEvent::UserEvent(UserEvent::Quit)
+            WinEvent::UserEvent(())
                 | WinEvent::WindowEvent {
                     event: WindowEvent::CloseRequested,
                     ..
@@ -170,7 +179,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     });
 }
 
-fn build_window(target: &EventLoopWindowTarget<UserEvent>, args: &RunArgs) -> Result<Window> {
+fn build_window(target: &EventLoopWindowTarget<()>, args: &RunArgs) -> Result<Window> {
     let monitor = match args.screen {
         Some(i) => Some(
             target
@@ -227,7 +236,7 @@ fn execute(ch: &Channel, line: &str) -> Result<Flow> {
             ch.cue(&PathBuf::from(unquote(path)), action)?;
         }
         "play" => {
-            if ch.status().cued.is_some() {
+            if ch.has_cued() {
                 ch.take()?;
             } else {
                 ch.resume()?;
@@ -283,11 +292,7 @@ fn fmt_time(d: Duration) -> String {
 }
 
 fn print_status(s: &Status) {
-    let name = |p: &Option<PathBuf>| {
-        p.as_ref()
-            .and_then(|p| p.file_name())
-            .map_or("-".to_string(), |n| n.to_string_lossy().into_owned())
-    };
+    let name = |p: &Option<PathBuf>| p.as_deref().map_or("-".into(), file_name);
     let time = match (s.position, s.duration) {
         (Some(p), Some(d)) => format!("{} / {}", fmt_time(p), fmt_time(d)),
         (Some(p), None) => fmt_time(p),
@@ -323,12 +328,6 @@ fn print_event(ev: &Event) {
             }
         ),
         Event::Error { path, message } => eprintln!("! errore su {}: {message}", path.display()),
-    }
-}
-
-fn report(r: Result<()>) {
-    if let Err(e) = r {
-        eprintln!("! {e:#}");
     }
 }
 

@@ -29,12 +29,35 @@ pub(crate) enum PlayerMsg {
     Error(String),
 }
 
+/// Il nome della pipeline è anche il nome del producer di `intersink`.
 pub(crate) struct Player {
     pub(crate) id: u64,
-    pub(crate) producer: String,
     pub(crate) path: PathBuf,
-    pub(crate) is_image: bool,
+    timing: Timing,
+}
+
+/// Posizione e durata di un player, interrogabili senza tenere il lock del canale.
+#[derive(Clone)]
+pub(crate) struct Timing {
     pipeline: gst::Pipeline,
+    is_image: bool,
+}
+
+impl Timing {
+    pub(crate) fn position(&self) -> Option<Duration> {
+        self.pipeline
+            .query_position::<gst::ClockTime>()
+            .map(Duration::from)
+    }
+
+    pub(crate) fn duration(&self) -> Option<Duration> {
+        if self.is_image {
+            return None;
+        }
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .map(Duration::from)
+    }
 }
 
 impl Player {
@@ -113,29 +136,29 @@ impl Player {
             &pipeline,
             move |msg| match msg.view() {
                 gst::MessageView::Eos(_) => on_msg(id, PlayerMsg::Eos),
-                gst::MessageView::Error(e) => on_msg(id, PlayerMsg::Error(bus::error_text(e))),
+                gst::MessageView::Error(e) => {
+                    on_msg(id, PlayerMsg::Error(bus::text(&e.error(), e.debug())))
+                }
                 _ => {}
             },
         )?;
 
         let player = Self {
             id,
-            producer,
             path,
-            is_image,
-            pipeline,
+            timing: Timing { pipeline, is_image },
         };
         player.preroll()?;
         Ok(player)
     }
 
     fn preroll(&self) -> Result<()> {
-        self.pipeline
+        self.pipeline()
             .set_state(gst::State::Paused)
             .context("la clip non si apre")?;
-        let (res, _, _) = self.pipeline.state(gst::ClockTime::from_nseconds(
-            PREROLL_TIMEOUT.as_nanos() as u64,
-        ));
+        let (res, _, _) = self
+            .pipeline()
+            .state(gst::ClockTime::try_from(PREROLL_TIMEOUT)?);
         match res {
             Ok(gst::StateChangeSuccess::Success | gst::StateChangeSuccess::NoPreroll) => Ok(()),
             Ok(gst::StateChangeSuccess::Async) => bail!("la clip non è pronta dopo 10 s"),
@@ -144,46 +167,37 @@ impl Player {
     }
 
     pub(crate) fn pipeline(&self) -> &gst::Pipeline {
-        &self.pipeline
+        &self.timing.pipeline
+    }
+
+    pub(crate) fn timing(&self) -> &Timing {
+        &self.timing
     }
 
     pub(crate) fn play(&self) -> Result<()> {
-        self.pipeline.set_state(gst::State::Playing)?;
+        self.pipeline().set_state(gst::State::Playing)?;
         Ok(())
     }
 
     pub(crate) fn pause(&self) -> Result<()> {
-        self.pipeline.set_state(gst::State::Paused)?;
+        self.pipeline().set_state(gst::State::Paused)?;
         Ok(())
     }
 
     pub(crate) fn seek(&self, position: Duration) -> Result<()> {
-        let pos = gst::ClockTime::from_nseconds(position.as_nanos() as u64);
-        self.pipeline
-            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, pos)
+        self.pipeline()
+            .seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::try_from(position)?,
+            )
             .context("seek non riuscito")?;
         Ok(())
-    }
-
-    pub(crate) fn position(&self) -> Option<Duration> {
-        self.pipeline
-            .query_position::<gst::ClockTime>()
-            .map(|t| Duration::from_nanos(t.nseconds()))
-    }
-
-    pub(crate) fn duration(&self) -> Option<Duration> {
-        if self.is_image {
-            return None;
-        }
-        self.pipeline
-            .query_duration::<gst::ClockTime>()
-            .map(|t| Duration::from_nanos(t.nseconds()))
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        bus::stop(&self.pipeline);
+        bus::stop(self.pipeline());
     }
 }
 

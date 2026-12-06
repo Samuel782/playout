@@ -38,10 +38,10 @@ pub(crate) fn stop(pipeline: &gst::Pipeline) {
     let _ = pipeline.set_state(gst::State::Null);
 }
 
-/// Testo leggibile di un messaggio di errore.
-pub(crate) fn error_text(e: &gst::message::Error) -> String {
-    match e.debug() {
-        Some(d) => format!("{} ({d})", e.error()),
-        None => e.error().to_string(),
+/// Testo leggibile di un errore o avviso del bus: `messaggio (dettagli di debug)`.
+pub(crate) fn text(error: &gst::glib::Error, debug: Option<impl std::fmt::Display>) -> String {
+    match debug {
+        Some(d) => format!("{error} ({d})"),
+        None => error.to_string(),
     }
 }

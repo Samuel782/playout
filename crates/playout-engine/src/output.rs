@@ -21,7 +21,7 @@ use gstreamer as gst;
 use gstreamer_video as gst_video;
 use playout_core::config::OutputFormat;
 
-use crate::bus;
+use crate::{bus, lock};
 
 /// Funzione che riceve ogni frame d'uscita (NV12, stride = larghezza).
 pub type FrameProbe = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -145,9 +145,11 @@ impl Output {
         });
 
         bus::spawn("output-bus".into(), &pipeline, |msg| match msg.view() {
-            gst::MessageView::Error(e) => tracing::error!("uscita: {}", bus::error_text(e)),
+            gst::MessageView::Error(e) => {
+                tracing::error!("uscita: {}", bus::text(&e.error(), e.debug()))
+            }
             gst::MessageView::Warning(w) => {
-                tracing::warn!("uscita: {} ({:?})", w.error(), w.debug())
+                tracing::warn!("uscita: {}", bus::text(&w.error(), w.debug()))
             }
             _ => {}
         })?;
@@ -186,9 +188,10 @@ impl Output {
     }
 
     /// Collega il program a un altro player (taglio).
-    pub(crate) fn set_producer(&self, producer: &str, pipeline: &gst::Pipeline) {
+    /// `pipeline` è quella del player: il suo nome è il nome del producer.
+    pub(crate) fn set_producer(&self, pipeline: &gst::Pipeline) {
         *lock(&self.source) = Some(pipeline.downgrade());
-        self.intersrc.set_property("producer-name", producer);
+        self.intersrc.set_property("producer-name", pipeline.name());
     }
 
     /// # Safety
@@ -214,15 +217,17 @@ impl Output {
     }
 
     pub(crate) fn stats(&self) -> SinkStats {
-        // glimagesink è un bin: le statistiche stanno nel sink vero, nella proprietà `sink`.
-        let sink = match self.sink.find_property("sink") {
-            Some(_) => self.sink.property::<Option<gst::Element>>("sink"),
-            None => Some(self.sink.clone()),
+        // Il sink può essere un bin (glimagesink, autovideosink): le statistiche stanno
+        // nel primo elemento interno che le espone.
+        let has_stats = |e: &gst::Element| e.find_property("stats").is_some();
+        let sink = if has_stats(&self.sink) {
+            Some(self.sink.clone())
+        } else {
+            self.sink
+                .downcast_ref::<gst::Bin>()
+                .and_then(|bin| bin.iterate_recurse().into_iter().flatten().find(has_stats))
         };
-        let Some(s) = sink
-            .filter(|s| s.find_property("stats").is_some())
-            .map(|s| s.property::<gst::Structure>("stats"))
-        else {
+        let Some(s) = sink.map(|s| s.property::<gst::Structure>("stats")) else {
             return SinkStats::default();
         };
         SinkStats {
@@ -236,10 +241,6 @@ impl Drop for Output {
     fn drop(&mut self) {
         bus::stop(&self.pipeline);
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Porta i tempi dei frame dal player all'uscita.
