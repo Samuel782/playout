@@ -1,0 +1,262 @@
+# Playout — Roadmap
+
+Software di playout per conferenze: trasmette in modo pulito contributi video, slide e immagini
+verso OBS (e ATEM), organizzati per **sale → panel → relatori**, con più operatori, clicker,
+monitor di confidenza e grafiche.
+
+## Requisiti fissati
+
+| Area | Decisione |
+|---|---|
+| Linguaggio | Rust (backend/motore), TypeScript solo per la UI web |
+| Piattaforme | macOS e Windows |
+| Formati | 1080p (25/50/29.97/59.94) e **4K UHD** |
+| Uscite video | NDI (con alpha), fullscreen su monitor/HDMI; poi Syphon/Spout e DeckLink |
+| Audio | **Entrambi**: incorporato nell'NDI **e** su scheda audio fisica, con routing dei canali |
+| Controllo OBS | obs-websocket v5 (cambio scena, tally, azioni di fine contributo) |
+| Operatori | **Più operatori** in contemporanea, con ruoli |
+| Relatore | **Clicker** + **monitor di confidenza** |
+| Grafiche | Lower third e grafiche con alpha, generati dai dati di panel e relatori |
+| Web | Pagine web pulite (anche **solo una sezione**), YouTube/Vimeo senza controlli |
+
+## Architettura
+
+```
+┌──────────────────────────── Macchina di playout (una per sala) ─────────────────────────────┐
+│                                                                                              │
+│  playout-server (axum: HTTP + WebSocket) ── stato autoritativo, comandi, eventi              │
+│        │                                                                                     │
+│        ├── playout-core      modello dati, comandi, cue/rundown, persistenza progetto        │
+│        ├── playout-engine    GStreamer: decodifica, compositor, mixer audio                  │
+│        │       └── outputs:  Fullscreen · NDI (ndisink) · Audio device · [Syphon/Spout/DL]   │
+│        ├── playout-media     probe/preflight, miniature, PDF→immagini, conversione PPTX/Key  │
+│        ├── playout-web       webview di sistema + cattura: pagine, sezioni, YouTube          │
+│        ├── playout-gfx       render delle grafiche (alpha) da template + dati                │
+│        └── playout-obs       client obs-websocket (obws): scene, tally, stato                │
+│                                                                                              │
+└───────────────▲─────────────────────▲──────────────────────────▲────────────────────────────┘
+                │ WebSocket           │ WebSocket                │ WebSocket
+     UI operatore (Tauri)    UI web nel browser         Monitor di confidenza (pagina web
+     regia / contenuti       (secondo operatore,        sul PC del leggio, cattura anche
+                             tablet)                    i tasti del clicker)
+```
+
+Principi:
+- **Motore headless e separato dalla UI.** Se la UI va in crash, l'uscita in onda continua.
+- **Un solo stato autoritativo** sul server: i client mandano comandi e ricevono eventi o
+  snapshot. In questo modo più operatori vedono sempre la stessa cosa.
+- **Uscite come plugin** dietro un trait comune: si aggiungono senza toccare il motore.
+- **Cartella progetto portabile**: `progetto.playout/` contiene `project.json` (o SQLite),
+  `media/`, `thumbs/` e `cache/`.
+
+### Struttura del workspace Cargo
+
+```
+crates/
+  playout-core/      # tipi di dominio, comandi, stato, persistenza (nessuna dipendenza GStreamer)
+  playout-engine/    # pipeline GStreamer, output, audio
+  playout-media/     # ffprobe/gst-discoverer, thumbnail, pdfium, conversioni
+  playout-web/       # webview di sistema (wry) + cattura finestra, sezioni, pulizia, YouTube/Vimeo
+  playout-gfx/       # renderer grafiche
+  playout-obs/       # integrazione OBS
+  playout-server/    # API HTTP/WS, sessioni operatori, ruoli
+apps/
+  playout-desktop/   # app Tauri (avvia il server in-process + UI)
+  playout-cli/       # tool di test/headless (utile per lo sviluppo del motore)
+web/                 # frontend (Svelte + TypeScript): UI operatore + monitor di confidenza
+```
+
+### Modello dati
+
+```
+Evento
+ └─ Sala                         (= una macchina/istanza di playout, con le sue uscite)
+     └─ Sessione                 (es. "Mattina")
+         └─ Panel / Intervento   (orario previsto, moderatore)
+             └─ Relatore         (nome, ruolo, organizzazione → usati dalle grafiche)
+                 └─ Contributo   (Video | Deck di slide | Immagine | Pagina web | YouTube/Vimeo | Grafica)
+                      impostazioni: in/out, loop, volume, azione di fine
+                      (ultimo frame / nero / successivo / scena OBS X), stato preflight
+```
+
+## Scelte tecniche chiave
+
+- **GStreamer** (`gstreamer-rs`) come motore: decodifica hardware (VideoToolbox su Mac,
+  D3D11/D3D12 su Windows), compositor, mixer audio e playback frame-accurate.
+- **NDI** tramite `ndisink` di `gst-plugins-rs`: carica il runtime NDI a runtime, quindi non
+  linkiamo l'SDK. L'utente installa NDI Tools/Runtime. Nota 4K: NDI full bandwidth in UHD
+  richiede ~250 Mbit/s, quindi rete a 1 GbE dedicata o superiore.
+- **Audio fisico**: sink GStreamer (`osxaudiosink` / `wasapi2sink`), con device e canali
+  configurabili. Lo stesso mixer alimenta l'NDI.
+- **Slide**: rendering PDF nativo con `pdfium-render`. PPTX e Keynote vengono convertiti in
+  PDF (LibreOffice headless, Keynote via AppleScript su Mac, PowerPoint via COM su Windows)
+  e serve una revisione obbligatoria prima di andare in onda.
+- **Pagine web**: le **webview di sistema** già usate da Tauri (WKWebView su macOS, WebView2 su
+  Windows), aperte tramite `wry` in una finestra dedicata, senza bordi, alla risoluzione
+  d'uscita. I frame vengono catturati con le API di sistema (**ScreenCaptureKit** su macOS,
+  **Windows.Graphics.Capture** su Windows, entrambe su GPU a 50/60 fps anche in 4K) e
+  passati al motore. Anche l'audio della pagina entra nel mixer, catturato per processo:
+  su Mac con un *process tap* di Core Audio sui processi di WebKit (che toglie l'audio dalle
+  casse del Mac mentre lo catturiamo), su Windows con il loopback WASAPI per processo.
+  La finestra resta sullo schermo, sotto le altre o dietro l'uscita fullscreen: fuori dallo
+  schermo WebKit smette di disegnare. Binding macOS con `objc2` (niente ponti Swift).
+  Non distribuiamo nessun motore web: niente peso aggiunto, aggiornamenti a carico del
+  sistema. Tutto sta dietro un trait `WebRenderer`, così in futuro si possono aggiungere
+  Servo o CEF senza toccare il resto.
+- **Server**: `axum` + `tokio`, messaggi JSON tipizzati e condivisi con il frontend
+  (generazione dei tipi TS con `ts-rs` o `specta`).
+- **UI**: Tauri 2 + Svelte. La stessa UI web è servita anche dal server per gli operatori remoti.
+- **Grafiche**: renderer Rust (`vello` o `tiny-skia` + `cosmic-text` per il testo) su un layer
+  con alpha. Escono come sorgente NDI separata (key+fill implicito), compositate nel programma
+  o in entrambi i modi. *Da confermare alla Fase 11: in alternativa, template HTML renderizzati
+  con la stessa pipeline webview + cattura della Fase 7.*
+
+## Fasi
+
+Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volta.
+
+### Fase 0 — Fondamenta *(in chiusura: manca la verifica su Windows e in CI)*
+- Workspace Cargo, lint (clippy, rustfmt), logging (`tracing`), configurazione.
+- Installazione GStreamer (Mac: pkg ufficiale o brew; Windows: MSVC runtime + devel).
+- CI GitHub Actions su macOS e Windows (build + test).
+- Prova webview e cattura: una pagina (con audio, es. YouTube) aperta con `wry` e catturata
+  a 50 fps su Mac e Windows, con la finestra nascosta alla vista dell'operatore.
+- ✅ *Fatto quando:* `cargo build` passa su entrambe le piattaforme e un test GStreamer
+  "videotestsrc" gira in CI.
+- *Risultati della prova su Mac (6/12/2026):* cattura a 48 fps con schermo a 60 Hz, buco
+  massimo ~25 ms, anche con la finestra coperta da un'altra. Audio WebAudio catturato con il
+  process tap. Fuori schermo la pagina va in pausa (0 fps); con opacità quasi zero la
+  trasparenza finisce nei frame. Aperti: livello audio misurato più basso del previsto
+  (-47 contro -23 dBFS, da calibrare), audio su Windows, prova con YouTube.
+
+### Fase 1 — Motore minimo
+- `playout-engine`: un canale di program con video e immagini, su una finestra fullscreen
+  sullo schermo scelto.
+- Comandi: load / play / pause / stop / seek, hold dell'ultimo frame, nero.
+- Formato di uscita fisso per sala (es. 1080p50, 2160p50) con scaling e letterbox automatici.
+- `playout-cli` per pilotarlo da terminale.
+- ✅ *Fatto quando:* un MP4/MOV (H.264, HEVC, ProRes) va in onda fullscreen fluido a 1080p e 4K.
+
+### Fase 2 — Uscite NDI e audio
+- Trait `Output`; uscita NDI (video + audio); uscita audio su device con selezione dei canali.
+- Metering audio (VU) esposto come eventi.
+- ✅ *Fatto quando:* OBS riceve la sorgente NDI con audio e lo stesso audio esce dalla
+  scheda fisica, in sync.
+
+### Fase 3 — Progetto, ingest e preflight
+- Modello dati completo in `playout-core` e persistenza della cartella progetto.
+- Ingest: copia dei media nel progetto, probe, miniature, controllo preflight (codec,
+  risoluzione, VFR, audio assente/mono, durata) con stati ok / avviso / errore.
+- ✅ *Fatto quando:* si crea un evento con sale, panel e relatori da CLI e i media vengono
+  verificati.
+
+### Fase 4 — Server di controllo
+- `playout-server`: API WebSocket (comandi ed eventi) + HTTP (upload media, miniature).
+- Stato autoritativo, snapshot alla connessione, eventi incrementali.
+- ✅ *Fatto quando:* due client WS vedono lo stesso stato e la stessa riproduzione in tempo reale.
+
+### Fase 5 — UI operatore
+- App Tauri: rundown ad albero (sessione → panel → relatore → contributi), drag & drop dei
+  file, preview/program, pulsanti TAKE/NEXT/STOP, timer del contributo (trascorso/rimanente).
+- Scorciatoie da tastiera per la regia.
+- ✅ *Fatto quando:* si gestisce un'intera sessione di prova solo dalla UI.
+
+### Fase 6 — Slide
+- PDF → render alla risoluzione di uscita (anche 4K), cache delle pagine, avanti/indietro
+  istantaneo.
+- Conversione PPTX/Keynote → PDF e schermata di revisione.
+- Video dentro i deck: estratti come contributi collegati.
+- ✅ *Fatto quando:* un deck di 80 slide scorre senza ritardi in 4K.
+
+### Fase 7 — Pagine web e YouTube
+- `playout-web`: webview di sistema in una finestra dedicata alla risoluzione d'uscita
+  (1080p/4K), catturata e passata al motore, con l'audio della pagina nel mixer (quindi su
+  NDI e su scheda fisica). Nessuna barra, cursore o scrollbar.
+- **Selettore di sezione** nella UI (ruolo Contenuti):
+  - *Modalità elemento*: passando il mouse sulla pagina si evidenziano i blocchi (come
+    l'ispettore del browser) e un clic sceglie quello da mostrare. In onda va solo
+    quell'elemento, scalato a tutto schermo, con sfondo e margini a scelta. Salviamo un
+    selettore CSS, così la scelta regge anche se la pagina si sposta un po'.
+  - *Modalità rettangolo*: si disegna un riquadro su una larghezza di pagina fissata, che
+    viene ritagliato e scalato.
+  - Più sezioni della stessa pagina diventano più contributi (es. tabella e grafico).
+- **Pulizia della pagina**: blocco della pubblicità (crate `adblock`), chiusura dei banner
+  cookie, elementi da nascondere con un clic, zoom, CSS personalizzato.
+- **Live o istantanea**, per ogni pagina: *Live*, *Istantanea* (catturata in preparazione,
+  funziona senza rete) oppure *Live con fallback* sull'istantanea se la rete cade.
+- **Profilo persistente per progetto**: l'operatore fa il login prima (es. dashboard
+  privati) e i cookie restano salvati nel progetto.
+- In onda: scroll morbido da operatore o clicker, autoscroll a velocità impostata, refresh.
+- **YouTube / Vimeo**:
+  - Player embed ufficiale dentro una pagina interna, senza controlli né overlay, comandato
+    dai nostri TAKE/PAUSA/SEEK/volume.
+  - In pausa congeliamo noi l'ultimo frame, così non compaiono i "video suggeriti".
+  - Preflight: verifica che il video sia incorporabile, durata, miniatura, avviso se il video
+    può mostrare pubblicità (in embed non si possono togliere).
+  - *Da decidere:* import offline (scaricare prima il video, solo per contenuti di cui si
+    hanno i diritti), così diventa un normale contributo video senza bisogno di rete.
+- ✅ *Fatto quando:* una sezione di una pagina e un video YouTube vanno in onda puliti, con
+  audio e senza alcun elemento del browser, sia a 1080p sia in 4K.
+
+### Fase 8 — Clicker e monitor di confidenza
+- **Clicker**: i telecomandi emulano tastiera (PageUp/PageDown, frecce, B, F5, Esc). Il
+  clicker si può collegare in due punti:
+  1. sul PC del leggio, dove la pagina del monitor di confidenza cattura i tasti e li invia
+     al server (scelta consigliata, nessun permesso di sistema);
+  2. sulla macchina di playout, con un listener globale dei tasti (Accessibilità su macOS),
+     attivabile solo quando il contributo corrente è un deck.
+- Regole: il clicker comanda solo le slide del relatore in onda, e la regia lo può bloccare.
+- **Monitor di confidenza**: pagina web/uscita dedicata con slide corrente e successiva,
+  timer dell'intervento (con soglie colore), orologio, note e messaggi dalla regia.
+- ✅ *Fatto quando:* il relatore avanza con il clicker e vede la slide successiva e il tempo.
+
+### Fase 9 — Integrazione OBS
+- `playout-obs` con `obws`: connessione, scelta della scena "contributi", cambio scena
+  automatico al TAKE e a fine contributo, **tally** (bordo rosso nella UI quando la nostra
+  sorgente è in program), stato della connessione.
+- ✅ *Fatto quando:* TAKE di un video → OBS passa alla scena; a fine video → torna alla camera.
+
+### Fase 10 — Multi-operatore e multi-sala
+- Ruoli: **Regia** (on air), **Contenuti** (ingest, preparazione rundown), **Slide/Relatore**
+  (solo navigazione), **Sola lettura**.
+- Lock sugli elementi in onda (non si possono modificare o cancellare), log delle azioni con
+  autore.
+- Upload dei media da remoto verso la macchina della sala; discovery delle sale in LAN (mDNS).
+- ✅ *Fatto quando:* tre operatori su tre PC lavorano sulla stessa sala senza conflitti.
+
+### Fase 11 — Grafiche
+- Template di lower third, titolo panel, "prossimo intervento", logo/bug, con campi legati
+  ai dati del relatore.
+- Animazioni in/out, uscita con alpha (NDI dedicato) e/o composite sul program.
+- Editor semplice dei template (colori, font, posizione) per evento.
+- ✅ *Fatto quando:* al TAKE di un relatore il lower third si popola e va in onda con alpha in OBS.
+
+### Fase 12 — Uscite e controlli aggiuntivi
+- Syphon (macOS) / Spout (Windows) per latenza zero sulla stessa macchina.
+- DeckLink SDI/HDMI (fill + key per ATEM).
+- Integrazione Bitfocus Companion / Stream Deck (HTTP/OSC).
+
+### Fase 13 — Affidabilità e rilascio
+- Stress test (4K per ore, deck enormi, riconnessioni), watchdog del motore, recovery dello stato.
+- Installer firmati (macOS notarizzato, Windows MSI) con verifica delle dipendenze
+  (GStreamer, NDI runtime).
+- Manuale operatore.
+
+## Rischi noti
+
+- **Distribuzione di GStreamer** su Windows/macOS: va incluso nell'installer e testato
+  presto (Fase 0).
+- **4K via NDI**: banda di rete; valutare NDI HX o 10 GbE.
+- **Conversione PPTX**: la fedeltà non è garantita (font, animazioni), quindi resta il
+  passaggio di revisione obbligatorio.
+- **Cattura delle webview**: due implementazioni (macOS e Windows). Su Mac servono i permessi
+  *Registrazione schermo* e *Registrazione audio di sistema*, e il process tap richiede
+  macOS 14.2+. I pid dei processi di WebKit si leggono da proprietà private di WKWebView
+  (`_webProcessIdentifier`, `_gpuProcessIdentifier`): vanno ricontrollate a ogni major di
+  macOS. La finestra catturata non deve mai essere minimizzata né spostata fuori schermo.
+- **Motori diversi**: WebKit su Mac e Chromium/Edge su Windows possono mostrare la stessa
+  pagina in modo leggermente diverso. L'anteprima nella UI usa lo stesso motore dell'uscita.
+- **YouTube in embed**: dipende dalla rete della sala, i video monetizzati possono mostrare
+  pubblicità e alcuni video non sono incorporabili. Il preflight lo segnala.
+- **Hotkey globali su macOS**: richiedono il permesso di Accessibilità; per questo la via
+  consigliata è il clicker sul monitor di confidenza.

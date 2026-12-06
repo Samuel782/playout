@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  GSTREAMER_VERSION: "1.28.9"
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: GStreamer (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gstreamer
+
+      - name: GStreamer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = $env:GSTREAMER_VERSION
+          $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$v/msvc/gstreamer-1.0-msvc-x86_64-$v.exe"
+          Invoke-WebRequest $url -OutFile gstreamer.exe
+          Start-Process .\gstreamer.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TYPE=full" -Wait
+          $root = "C:\Program Files\gstreamer\1.0\msvc_x86_64"
+          if (-not (Test-Path "$root\lib\pkgconfig")) {
+            Get-ChildItem "C:\Program Files\gstreamer" -Depth 3 | Select-Object FullName
+            throw "GStreamer (file di sviluppo) non trovato in $root"
+          }
+          choco install pkgconfiglite -y --no-progress
+          "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Formattazione
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test (incluso videotestsrc)
+        run: cargo test --workspace
+
+      - name: Doctor
+        run: cargo run -p playout-cli -- doctor

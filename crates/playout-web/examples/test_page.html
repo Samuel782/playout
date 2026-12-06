@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: #101418; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// Animazione: barra che scorre + contatore di frame, per vedere a occhio scatti e cali.
+const c = document.getElementById('c');
+const ctx = c.getContext('2d');
+function resize() { c.width = innerWidth * devicePixelRatio; c.height = innerHeight * devicePixelRatio; }
+addEventListener('resize', resize); resize();
+
+let frames = 0, rafThisSecond = 0, lastReport = performance.now();
+function draw(t) {
+  frames++; rafThisSecond++;
+  const w = c.width, h = c.height;
+  ctx.fillStyle = '#101418'; ctx.fillRect(0, 0, w, h);
+  const x = (t / 2000 % 1) * w;
+  ctx.fillStyle = '#e8b04a'; ctx.fillRect(x - w * 0.02, 0, w * 0.04, h);
+  ctx.fillStyle = '#fff'; ctx.font = `${h / 8}px -apple-system, Segoe UI, sans-serif`;
+  ctx.fillText(`frame ${frames}`, w * 0.05, h * 0.25);
+  ctx.font = `${h / 16}px -apple-system, Segoe UI, sans-serif`;
+  ctx.fillText(`${(t / 1000).toFixed(2)} s · ${document.visibilityState}`, w * 0.05, h * 0.4);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+// Ogni secondo riferisce al programma quanti rAF ha fatto la pagina (per distinguere
+// una pagina rallentata dal sistema da una cattura che perde frame).
+setInterval(() => {
+  const now = performance.now();
+  const fps = rafThisSecond * 1000 / (now - lastReport);
+  rafThisSecond = 0; lastReport = now;
+  window.ipc.postMessage(JSON.stringify({
+    raf_fps: Math.round(fps), visibility: document.visibilityState,
+    audio: actx.state, audio_time: Math.round(actx.currentTime * 10) / 10,
+  }));
+}, 1000);
+
+// Tono continuo a 440 Hz, -20 dBFS di picco, con WebAudio.
+const actx = new AudioContext();
+const osc = actx.createOscillator();
+const gain = actx.createGain();
+osc.frequency.value = 440;
+gain.gain.value = 0.1;
+osc.connect(gain).connect(actx.destination);
+osc.start();
+actx.resume().catch(e => window.ipc.postMessage(JSON.stringify({ audio_error: String(e) })));
+</script>
+</body>
+</html>
