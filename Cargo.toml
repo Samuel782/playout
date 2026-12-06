@@ -21,8 +21,10 @@ directories = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gstreamer = "0.25"
+gstreamer-video = "0.25"
 wry = "0.58"
 tao = "0.38"
+raw-window-handle = "0.6"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

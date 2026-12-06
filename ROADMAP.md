@@ -115,7 +115,7 @@ Evento
 
 Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volta.
 
-### Fase 0 — Fondamenta *(in chiusura: manca la verifica su Windows e in CI)*
+### Fase 0 — Fondamenta *(fatta: CI verde su macOS e Windows)*
 - Workspace Cargo, lint (clippy, rustfmt), logging (`tracing`), configurazione.
 - Installazione GStreamer (Mac: pkg ufficiale o brew; Windows: MSVC runtime + devel).
 - CI GitHub Actions su macOS e Windows (build + test).
@@ -129,13 +129,33 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
   trasparenza finisce nei frame. Aperti: livello audio misurato più basso del previsto
   (-47 contro -23 dBFS, da calibrare), audio su Windows, prova con YouTube.
 
-### Fase 1 — Motore minimo
+### Fase 1 — Motore minimo *(fatta su Mac; Windows da provare su hardware vero)*
 - `playout-engine`: un canale di program con video e immagini, su una finestra fullscreen
   sullo schermo scelto.
 - Comandi: load / play / pause / stop / seek, hold dell'ultimo frame, nero.
 - Formato di uscita fisso per sala (es. 1080p50, 2160p50) con scaling e letterbox automatici.
 - `playout-cli` per pilotarlo da terminale.
 - ✅ *Fatto quando:* un MP4/MOV (H.264, HEVC, ProRes) va in onda fullscreen fluido a 1080p e 4K.
+- *Com'è fatto:* una pipeline di uscita sempre accesa (nero live + `compositor` + sink) e una
+  pipeline per clip (`uridecodebin3` → scala con letterbox → `intersink`). L'uscita legge il
+  program con `intersrc`, che cambia producer al take: così il cue prepara la clip
+  successiva mentre l'altra è in onda e il taglio è netto. Il nero è l'alpha del pad del
+  program; l'hold viene da sé, perché il compositor ripete l'ultimo frame.
+- *Da sapere:*
+  - `intersrc` lascia i timestamp del player: l'uscita li riporta al proprio tempo (stesso
+    orologio di sistema per tutte le pipeline). Senza, il sink vero scarta tutto per QoS.
+  - Un `intersink` appena creato cancella le iscrizioni al producer `default` (plugin 0.15):
+    l'uscita parte con un nome suo.
+  - In Fase 2, con un sink audio che fornisce l'orologio, bisogna tenere un solo orologio
+    per uscita e player.
+- *Misure su Mac M2 (6/12/2026, `playout bench`):* tutte le clip di prova (H.264, HEVC,
+  ProRes; 1080p50, 2160p50, 4:3 a 25p, PNG, JPG) vanno a ritmo pieno sia in uscita 1080p50
+  sia 2160p50, senza frame scartati. Buco massimo di solito 24–30 ms, qualche picco a
+  50–90 ms all'avvio in 4K. 4K nativo con decodifica hardware: ~0,2 core; upscale da 1080p a
+  4K: ~1,2 core (scaling su CPU). In finestra (`glimagesink`) 4K a ~48 fps, 0 scartati.
+- *Aperti:* prova fullscreen su schermo esterno/HDMI da parte dell'operatore; Windows
+  (`d3d11videosink` su HWND) mai provato su hardware; l'audio delle clip è scartato fino
+  alla Fase 2; frame rate frazionari (29,97/59,94) non ancora gestiti nel formato.
 
 ### Fase 2 — Uscite NDI e audio
 - Trait `Output`; uscita NDI (video + audio); uscita audio su device con selezione dei canali.

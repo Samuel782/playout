@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 gstreamer.workspace = true
+gstreamer-video.workspace = true
+playout-core.workspace = true
 tracing.workspace = true
 
 [lints]
