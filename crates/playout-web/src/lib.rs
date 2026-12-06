@@ -12,5 +12,15 @@ pub mod stats;
 
 #[cfg(target_os = "macos")]
 mod webkit;
-#[cfg(target_os = "macos")]
-pub use webkit::{disable_occlusion_throttling, set_window_alpha, webkit_helper_pids};
+
+/// Prepara una webview d'uscita: non deve rallentare quando la sua finestra è coperta.
+/// Su macOS disattiva il rilevamento dell'occlusione di WebKit; su Windows non serve.
+/// Va chiamata dal thread principale.
+pub fn prepare_output_webview(webview: &wry::WebView) {
+    #[cfg(target_os = "macos")]
+    if !webkit::disable_occlusion_throttling(webview) {
+        tracing::warn!("questa versione di WebKit non permette di disattivare l'occlusione");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = webview;
+}

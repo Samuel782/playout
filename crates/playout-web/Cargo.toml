@@ -10,7 +10,6 @@ license.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 wry.workspace = true
-tao.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -33,3 +32,4 @@ workspace = true
 [dev-dependencies]
 clap.workspace = true
 playout-core.workspace = true
+tao.workspace = true

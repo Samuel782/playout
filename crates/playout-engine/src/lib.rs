@@ -20,7 +20,6 @@ pub fn gstreamer_version() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthReport {
     pub version: String,
-    pub frames: u64,
     /// Elementi opzionali trovati (`true`) o mancanti (`false`).
     pub elements: Vec<(&'static str, bool)>,
 }
@@ -91,7 +90,6 @@ pub fn health_check(frames: u64) -> anyhow::Result<HealthReport> {
     tracing::debug!(frames = got, "health check GStreamer ok");
     Ok(HealthReport {
         version: gstreamer_version(),
-        frames: got,
         elements,
     })
 }
@@ -103,7 +101,6 @@ mod tests {
     #[test]
     fn videotestsrc_produce_tutti_i_frame() {
         let report = health_check(100).expect("pipeline di test");
-        assert_eq!(report.frames, 100);
         assert!(report.version.starts_with("GStreamer 1."));
     }
 }

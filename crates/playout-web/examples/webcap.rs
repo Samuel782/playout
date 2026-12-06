@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use playout_web::capture::{Capture, CaptureConfig, CaptureTarget, FrameSink, VideoFrame};
-use playout_web::stats::{CaptureStats, StatsSummary};
+use playout_web::stats::{AudioLevel, CaptureStats, StatsSummary};
 use tao::dpi::{PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
+use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
 const TEST_PAGE: &str = include_str!("test_page.html");
@@ -73,34 +73,44 @@ enum Placement {
 }
 
 enum UserEvent {
+    /// La pagina ha avuto il tempo di caricarsi: si può avviare la cattura.
+    Start,
     Exit(i32),
-    /// Chiede al thread principale i pid dei processi ausiliari della webview.
-    HelperPids(std::sync::mpsc::Sender<Vec<u32>>),
+}
+
+/// Un frame BGRA copiato così com'è (con il suo stride).
+struct Snapshot {
+    width: u32,
+    height: u32,
+    stride: usize,
+    bgra: Vec<u8>,
 }
 
 /// Raccoglie statistiche e, su richiesta, copia un frame.
 struct Sink {
     stats: Mutex<CaptureStats>,
     want_snapshot: AtomicBool,
-    snapshot: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    snapshot: Mutex<Option<Snapshot>>,
 }
 
 impl FrameSink for Sink {
     fn on_video(&self, frame: &VideoFrame<'_>) {
         self.stats.lock().unwrap().on_frame(Instant::now());
         if self.want_snapshot.swap(false, Ordering::Relaxed) {
-            let mut rgb = Vec::with_capacity((frame.width * frame.height * 3) as usize);
-            for row in frame.data.chunks(frame.stride).take(frame.height as usize) {
-                for px in row[..frame.width as usize * 4].chunks_exact(4) {
-                    rgb.extend_from_slice(&[px[2], px[1], px[0]]); // BGRA → RGB
-                }
-            }
-            *self.snapshot.lock().unwrap() = Some((frame.width, frame.height, rgb));
+            // Solo una copia qui: la conversione si fa fuori dalla callback.
+            *self.snapshot.lock().unwrap() = Some(Snapshot {
+                width: frame.width,
+                height: frame.height,
+                stride: frame.stride,
+                bgra: frame.data.to_vec(),
+            });
         }
     }
 
     fn on_audio(&self, samples: &[f32], _channels: u32, _rate: u32) {
-        self.stats.lock().unwrap().on_audio(samples);
+        // Il calcolo avviene fuori dal lock: il thread audio lo tiene il meno possibile.
+        let level = AudioLevel::of(samples);
+        self.stats.lock().unwrap().add_audio(level);
     }
 }
 
@@ -109,18 +119,15 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let title = format!("Playout web output {}", std::process::id());
-
     let mut builder = WindowBuilder::new()
-        .with_title(&title)
+        .with_title("Playout web output")
         .with_decorations(false)
         .with_resizable(false)
         .with_inner_size(PhysicalSize::new(args.width, args.height));
     match args.placement {
-        Placement::Visible => {}
         Placement::Offscreen => builder = builder.with_position(PhysicalPosition::new(-30_000, 0)),
         Placement::Behind => builder = builder.with_always_on_bottom(true),
-        Placement::Covered | Placement::Transparent => {}
+        _ => {}
     }
     let window = builder.build(&event_loop)?;
     // La dimensione è in pixel: la ribadiamo dopo che la finestra ha preso il suo schermo.
@@ -154,15 +161,13 @@ fn main() -> anyhow::Result<()> {
     let webview = webview.build(&window)?;
     #[cfg(target_os = "macos")]
     if args.placement == Placement::Transparent {
-        playout_web::set_window_alpha(&webview, 0.01);
+        use wry::WebViewExtMacOS;
+        webview.ns_window().setAlphaValue(0.01);
     }
-    #[cfg(target_os = "macos")]
     if !args.allow_throttling {
-        let ok = playout_web::disable_occlusion_throttling(&webview);
-        println!("Rilevamento occlusione WebKit disattivato: {ok}");
+        playout_web::prepare_output_webview(&webview);
     }
 
-    let target = capture_target(&window, &title);
     let config = CaptureConfig {
         width: args.width,
         height: args.height,
@@ -170,30 +175,35 @@ fn main() -> anyhow::Result<()> {
         audio: !args.no_audio,
     };
     let proxy = event_loop.create_proxy();
-    let seconds = args.seconds;
-    let snapshot = args.snapshot.clone();
-    std::thread::spawn(move || {
+    {
         // Lascia alla pagina il tempo di caricarsi (e a WebKit di avviare i processi).
-        std::thread::sleep(Duration::from_secs(2));
-        let target = with_helper_pids(target, &proxy);
-        let code = match measure(target, config, seconds, snapshot) {
-            Ok(true) => 0,
-            Ok(false) => 1,
-            Err(e) => {
-                eprintln!("Errore: {e:#}");
-                2
-            }
-        };
-        exit(&proxy, code);
-    });
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = proxy.send_event(UserEvent::Start);
+        });
+    }
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::UserEvent(UserEvent::Exit(code)) => std::process::exit(code),
-            Event::UserEvent(UserEvent::HelperPids(reply)) => {
-                let _ = reply.send(helper_pids(&webview));
+            Event::UserEvent(UserEvent::Start) => {
+                let target = CaptureTarget::for_webview(&window, &webview);
+                let proxy = proxy.clone();
+                let (seconds, snapshot) = (args.seconds, args.snapshot.clone());
+                std::thread::spawn(move || {
+                    let code = match target.and_then(|t| measure(t, config, seconds, snapshot)) {
+                        Ok(true) => 0,
+                        Ok(false) => 1,
+                        Err(e) => {
+                            eprintln!("Errore: {e:#}");
+                            2
+                        }
+                    };
+                    exit(&proxy, code);
+                });
             }
+            Event::UserEvent(UserEvent::Exit(code)) => std::process::exit(code),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -208,48 +218,6 @@ fn main() -> anyhow::Result<()> {
 fn exit(proxy: &EventLoopProxy<UserEvent>, code: i32) {
     if proxy.send_event(UserEvent::Exit(code)).is_err() {
         std::process::exit(code);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn capture_target(window: &Window, _title: &str) -> CaptureTarget {
-    use tao::platform::windows::WindowExtWindows;
-    CaptureTarget::RawHandle(window.hwnd())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn capture_target(_window: &Window, title: &str) -> CaptureTarget {
-    CaptureTarget::TitledWindow {
-        pid: std::process::id(),
-        title: title.to_owned(),
-        audio_pids: Vec::new(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn helper_pids(webview: &wry::WebView) -> Vec<u32> {
-    playout_web::webkit_helper_pids(webview)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn helper_pids(_webview: &wry::WebView) -> Vec<u32> {
-    Vec::new()
-}
-
-fn with_helper_pids(target: CaptureTarget, proxy: &EventLoopProxy<UserEvent>) -> CaptureTarget {
-    let CaptureTarget::TitledWindow { pid, title, .. } = target else {
-        return target;
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let pids = match proxy.send_event(UserEvent::HelperPids(tx)) {
-        Ok(()) => rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    println!("Processi ausiliari WebKit: {pids:?}");
-    CaptureTarget::TitledWindow {
-        pid,
-        title,
-        audio_pids: pids,
     }
 }
 
@@ -285,14 +253,24 @@ fn measure(
     }
     capture.stop()?;
 
-    if let (Some(path), Some((w, h, rgb))) = (snapshot, sink.snapshot.lock().unwrap().take()) {
-        let mut f = BufWriter::new(File::create(&path)?);
-        write!(f, "P6\n{w} {h}\n255\n")?;
-        f.write_all(&rgb)?;
+    if let (Some(path), Some(frame)) = (snapshot, sink.snapshot.lock().unwrap().take()) {
+        save_ppm(&path, &frame)?;
         println!("Frame salvato in {}", path.display());
     }
 
     Ok(verdict(&per_second, config))
+}
+
+/// Salva un frame BGRA come PPM (RGB), senza dipendenze per le immagini.
+fn save_ppm(path: &std::path::Path, frame: &Snapshot) -> anyhow::Result<()> {
+    let mut f = BufWriter::new(File::create(path)?);
+    write!(f, "P6\n{} {}\n255\n", frame.width, frame.height)?;
+    for row in frame.bgra.chunks(frame.stride).take(frame.height as usize) {
+        for px in row[..frame.width as usize * 4].chunks_exact(4) {
+            f.write_all(&[px[2], px[1], px[0]])?;
+        }
+    }
+    Ok(())
 }
 
 fn line(s: &StatsSummary) -> String {
@@ -318,11 +296,11 @@ fn verdict(per_second: &[StatsSummary], config: CaptureConfig) -> bool {
     let audio_db = per_second
         .iter()
         .filter_map(|s| s.audio_rms_db)
-        .fold(f32::MIN, f32::max);
+        .reduce(f32::max);
 
     let video_ok =
         avg_fps >= f64::from(config.fps) * 0.95 && worst_gap < Duration::from_millis(100);
-    let audio_ok = !config.audio || audio_db > -60.0;
+    let audio_ok = !config.audio || audio_db.is_some_and(|db| db > -60.0);
 
     println!();
     println!(
@@ -334,11 +312,7 @@ fn verdict(per_second: &[StatsSummary], config: CaptureConfig) -> bool {
     if config.audio {
         println!(
             "Audio: livello massimo {} → {}",
-            if audio_db > f32::MIN {
-                format!("{audio_db:.1} dBFS")
-            } else {
-                "nessun audio".into()
-            },
+            audio_db.map_or("nessun audio".into(), |db| format!("{db:.1} dBFS")),
             if audio_ok { "OK" } else { "NON OK" }
         );
     }

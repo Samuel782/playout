@@ -54,12 +54,10 @@ define_class!(
             &self,
             _stream: &SCStream,
             sample: &CMSampleBuffer,
-            kind: SCStreamOutputType,
+            _kind: SCStreamOutputType,
         ) {
-            let sink = &*self.ivars().sink;
-            if kind == SCStreamOutputType::Screen {
-                video(sink, sample);
-            }
+            // Registriamo solo l'output video.
+            video(&*self.ivars().sink, sample);
         }
     }
 );
@@ -101,17 +99,34 @@ fn video(sink: &dyn FrameSink, sample: &CMSampleBuffer) {
 struct SendPtr<T>(T);
 unsafe impl<T> Send for SendPtr<T> {}
 
+fn ns_error(e: &NSError) -> String {
+    e.localizedDescription().to_string()
+}
+
+/// Chiama un'API asincrona con completion `^(NSError *)` e ne aspetta l'esito.
+fn wait_completion(
+    what: &str,
+    call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>),
+) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    let done = RcBlock::new(move |error: *mut NSError| {
+        let _ = tx.send(unsafe { error.as_ref() }.map(ns_error));
+    });
+    call(&done);
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(None) => Ok(()),
+        Ok(Some(err)) => bail!("{what}: {err}"),
+        Err(_) => bail!("{what}: nessuna risposta"),
+    }
+}
+
 fn shareable_content() -> anyhow::Result<Retained<SCShareableContent>> {
     let (tx, rx) = mpsc::channel::<SendPtr<Result<Retained<SCShareableContent>, String>>>();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
-            let result = match unsafe { Retained::retain(content) } {
-                Some(c) => Ok(c),
-                None => Err(unsafe { error.as_ref() }.map_or_else(
-                    || "errore sconosciuto".into(),
-                    |e| e.localizedDescription().to_string(),
-                )),
-            };
+            let result = unsafe { Retained::retain(content) }.ok_or_else(|| {
+                unsafe { error.as_ref() }.map_or_else(|| "errore sconosciuto".into(), ns_error)
+            });
             let _ = tx.send(SendPtr(result));
         },
     );
@@ -130,51 +145,27 @@ fn shareable_content() -> anyhow::Result<Retained<SCShareableContent>> {
         )
 }
 
-fn ns_error(e: &NSError) -> String {
-    e.localizedDescription().to_string()
-}
-
-/// Crea e avvia uno stream con gli output richiesti.
+/// Crea e avvia uno stream che consegna i frame video a `output`.
 unsafe fn start_stream(
     filter: &SCContentFilter,
     cfg: &SCStreamConfiguration,
     output: &StreamOutput,
     queue: &DispatchQueue,
-    kinds: &[SCStreamOutputType],
 ) -> anyhow::Result<Retained<SCStream>> {
     unsafe {
         let stream =
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), filter, cfg, None);
-        let proto = ProtocolObject::from_ref(output);
-        for &kind in kinds {
-            stream
-                .addStreamOutput_type_sampleHandlerQueue_error(proto, kind, Some(queue))
-                .map_err(|e| anyhow!("output {kind:?}: {}", ns_error(&e)))?;
-        }
-        let (tx, rx) = mpsc::channel::<Option<String>>();
-        let done = RcBlock::new(move |error: *mut NSError| {
-            let _ = tx.send(error.as_ref().map(ns_error));
-        });
-        stream.startCaptureWithCompletionHandler(Some(&done));
-        if let Some(err) = rx
-            .recv_timeout(Duration::from_secs(10))
-            .context("avvio senza risposta")?
-        {
-            bail!("avvio della cattura: {err}");
-        }
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(output),
+                SCStreamOutputType::Screen,
+                Some(queue),
+            )
+            .map_err(|e| anyhow!("output video: {}", ns_error(&e)))?;
+        wait_completion("avvio della cattura", |done| {
+            stream.startCaptureWithCompletionHandler(Some(done))
+        })?;
         Ok(stream)
-    }
-}
-
-fn stop_stream(stream: &SCStream) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<Option<String>>();
-    let done = RcBlock::new(move |error: *mut NSError| {
-        let _ = tx.send(unsafe { error.as_ref() }.map(ns_error));
-    });
-    unsafe { stream.stopCaptureWithCompletionHandler(Some(&done)) };
-    match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Some(err)) => bail!("arresto della cattura: {err}"),
-        _ => Ok(()),
     }
 }
 
@@ -184,28 +175,15 @@ impl MacCapture {
         config: CaptureConfig,
         sink: Arc<dyn FrameSink>,
     ) -> anyhow::Result<Self> {
-        let CaptureTarget::TitledWindow {
-            pid,
-            title,
-            audio_pids,
-        } = target
-        else {
-            bail!("su macOS la finestra si indica con pid e titolo");
-        };
-
         let content = shareable_content()?;
         let windows = unsafe { content.windows() };
         let window = windows
             .iter()
-            .find(|w| unsafe {
-                w.title().is_some_and(|t| t.to_string() == *title)
-                    && w.owningApplication()
-                        .is_some_and(|a| a.processID() as u32 == *pid)
-            })
-            .with_context(|| format!("finestra \"{title}\" del processo {pid} non trovata"))?;
+            .find(|w| unsafe { w.windowID() } == target.window_id)
+            .with_context(|| format!("finestra {} non trovata", target.window_id))?;
 
         let queue = DispatchQueue::new("playout.web.capture", None);
-        let output = StreamOutput::new(sink);
+        let output = StreamOutput::new(sink.clone());
 
         // Video: solo la nostra finestra, anche se coperta o fuori dallo schermo.
         let video = unsafe {
@@ -221,21 +199,13 @@ impl MacCapture {
             cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
             cfg.setShowsCursor(false);
             cfg.setQueueDepth(5);
-            start_stream(
-                &filter,
-                &cfg,
-                &output,
-                &queue,
-                &[SCStreamOutputType::Screen],
-            )?
+            start_stream(&filter, &cfg, &output, &queue)?
         };
 
         // Audio: WebKit suona dai suoi processi ausiliari, che ScreenCaptureKit non vede.
         // Lo prendiamo con un process tap di Core Audio.
         let audio = if config.audio {
-            let mut pids = audio_pids.clone();
-            pids.push(*pid);
-            let tap = ProcessTap::start(&pids, output.ivars().sink.clone())?;
+            let tap = ProcessTap::start(&target.audio_pids, sink)?;
             if tap.is_none() {
                 tracing::warn!("nessun processo della webview sta suonando: audio non catturato");
             }
@@ -244,7 +214,10 @@ impl MacCapture {
             None
         };
 
-        tracing::info!(title, pid, "cattura ScreenCaptureKit avviata");
+        tracing::info!(
+            window_id = target.window_id,
+            "cattura ScreenCaptureKit avviata"
+        );
         Ok(Self {
             video,
             audio,
@@ -255,6 +228,8 @@ impl MacCapture {
 
     pub fn stop(self) -> anyhow::Result<()> {
         drop(self.audio);
-        stop_stream(&self.video)
+        wait_completion("arresto della cattura", |done| unsafe {
+            self.video.stopCaptureWithCompletionHandler(Some(done))
+        })
     }
 }

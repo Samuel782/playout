@@ -46,8 +46,9 @@ fn doctor(config_path: Option<PathBuf>, config: &Config) -> anyhow::Result<()> {
     let o = config.output;
     println!("Uscita:         {}x{} @ {} fps", o.width, o.height, o.fps);
 
-    let report = playout_engine::health_check(100)?;
-    println!("{}:  ok ({} frame di test)", report.version, report.frames);
+    const FRAMES: u64 = 100;
+    let report = playout_engine::health_check(FRAMES)?;
+    println!("{}:  ok ({FRAMES} frame di test)", report.version);
     println!("Elementi:");
     for (name, found) in report.elements {
         println!("  {} {name}", if found { "✓" } else { "·" });

@@ -7,24 +7,40 @@ use std::time::{Duration, Instant};
 pub struct CaptureStats {
     started: Instant,
     last_frame: Option<Instant>,
-    pub frames: u64,
-    pub max_gap: Duration,
-    pub audio_samples: u64,
-    /// Somma dei quadrati dei campioni, per l'RMS.
-    audio_sum_sq: f64,
-    pub audio_peak: f32,
+    frames: u64,
+    max_gap: Duration,
+    audio: AudioLevel,
+}
+
+/// Energia di un blocco di campioni. Si calcola fuori da ogni lock, poi si somma.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioLevel {
+    sum_sq: f64,
+    samples: u64,
+}
+
+impl AudioLevel {
+    pub fn of(samples: &[f32]) -> Self {
+        let sum_sq = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        Self {
+            sum_sq,
+            samples: samples.len() as u64,
+        }
+    }
+
+    /// Livello RMS in dBFS, `None` se non ci sono campioni.
+    pub fn rms_db(&self) -> Option<f32> {
+        (self.samples > 0).then(|| to_db((self.sum_sq / self.samples as f64).sqrt() as f32))
+    }
 }
 
 /// Riepilogo di una finestra di misura.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StatsSummary {
-    pub elapsed: Duration,
     pub fps: f64,
     pub max_gap: Duration,
-    pub audio_samples: u64,
     /// Livello RMS in dBFS (`None` se non è arrivato audio).
     pub audio_rms_db: Option<f32>,
-    pub audio_peak_db: Option<f32>,
 }
 
 impl Default for CaptureStats {
@@ -40,9 +56,7 @@ impl CaptureStats {
             last_frame: None,
             frames: 0,
             max_gap: Duration::ZERO,
-            audio_samples: 0,
-            audio_sum_sq: 0.0,
-            audio_peak: 0.0,
+            audio: AudioLevel::default(),
         }
     }
 
@@ -54,34 +68,21 @@ impl CaptureStats {
         self.frames += 1;
     }
 
-    pub fn on_audio(&mut self, samples: &[f32]) {
-        for &s in samples {
-            self.audio_sum_sq += f64::from(s) * f64::from(s);
-            self.audio_peak = self.audio_peak.max(s.abs());
-        }
-        self.audio_samples += samples.len() as u64;
+    pub fn add_audio(&mut self, level: AudioLevel) {
+        self.audio.sum_sq += level.sum_sq;
+        self.audio.samples += level.samples;
     }
 
     pub fn summary(&self, now: Instant) -> StatsSummary {
-        let elapsed = now.saturating_duration_since(self.started);
-        let secs = elapsed.as_secs_f64();
-        let (rms_db, peak_db) = if self.audio_samples == 0 {
-            (None, None)
-        } else {
-            let rms = (self.audio_sum_sq / self.audio_samples as f64).sqrt() as f32;
-            (Some(to_db(rms)), Some(to_db(self.audio_peak)))
-        };
+        let secs = now.saturating_duration_since(self.started).as_secs_f64();
         StatsSummary {
-            elapsed,
             fps: if secs > 0.0 {
                 self.frames as f64 / secs
             } else {
                 0.0
             },
             max_gap: self.max_gap,
-            audio_samples: self.audio_samples,
-            audio_rms_db: rms_db,
-            audio_peak_db: peak_db,
+            audio_rms_db: self.audio.rms_db(),
         }
     }
 
@@ -131,10 +132,9 @@ mod tests {
         let samples: Vec<f32> = (0..480)
             .map(|i| if i % 2 == 0 { 0.1 } else { -0.1 })
             .collect();
-        s.on_audio(&samples);
-        let sum = s.summary(Instant::now());
-        assert!((sum.audio_rms_db.unwrap() + 20.0).abs() < 0.01);
-        assert!((sum.audio_peak_db.unwrap() + 20.0).abs() < 0.01);
+        s.add_audio(AudioLevel::of(&samples));
+        let db = s.summary(Instant::now()).audio_rms_db.unwrap();
+        assert!((db + 20.0).abs() < 0.01);
     }
 
     #[test]

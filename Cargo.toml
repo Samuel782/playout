@@ -14,7 +14,6 @@ playout-engine = { path = "crates/playout-engine" }
 playout-web = { path = "crates/playout-web" }
 
 anyhow = "1"
-thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"

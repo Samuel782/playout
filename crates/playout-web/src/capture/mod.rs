@@ -9,6 +9,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use wry::raw_window_handle::HasWindowHandle;
+#[cfg(target_os = "windows")]
+use wry::raw_window_handle::RawWindowHandle;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -28,19 +32,49 @@ pub struct CaptureConfig {
     pub audio: bool,
 }
 
-/// Quale finestra catturare.
+/// Quale finestra catturare (e, su macOS, quali processi ascoltare per l'audio).
 #[derive(Debug, Clone)]
-pub enum CaptureTarget {
-    /// Finestra del processo `pid` con questo titolo esatto (macOS). L'audio si prende
-    /// dai processi `audio_pids` (i processi ausiliari di WebKit, vedi
-    /// [`crate::webkit_helper_pids`]).
-    TitledWindow {
-        pid: u32,
-        title: String,
-        audio_pids: Vec<u32>,
-    },
-    /// Handle nativo della finestra (HWND su Windows).
-    RawHandle(isize),
+pub struct CaptureTarget {
+    #[cfg(target_os = "macos")]
+    window_id: u32,
+    #[cfg(target_os = "macos")]
+    audio_pids: Vec<u32>,
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl CaptureTarget {
+    /// La finestra d'uscita che contiene `webview`. Va chiamata dal thread principale,
+    /// a pagina caricata: su macOS legge anche i processi di WebKit, che partono con lei.
+    pub fn for_webview(
+        window: &impl HasWindowHandle,
+        webview: &wry::WebView,
+    ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let _ = window;
+            let mut audio_pids = crate::webkit::helper_pids(webview);
+            audio_pids.push(std::process::id());
+            Ok(Self {
+                window_id: webview.ns_window().windowNumber() as u32,
+                audio_pids,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = webview;
+            match window.window_handle()?.as_raw() {
+                RawWindowHandle::Win32(h) => Ok(Self { hwnd: h.hwnd.get() }),
+                other => anyhow::bail!("handle di finestra inatteso: {other:?}"),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (window, webview);
+            anyhow::bail!("cattura della finestra non supportata su questa piattaforma");
+        }
+    }
 }
 
 /// Un frame video BGRA. I dati sono validi solo durante la callback.

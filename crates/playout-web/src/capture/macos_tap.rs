@@ -7,6 +7,7 @@
 //!
 //! Serve il permesso *Registrazione audio di sistema* (richiesto al primo avvio).
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
 use std::mem::size_of;
 use std::ptr::NonNull;
@@ -16,7 +17,6 @@ use anyhow::{Context, bail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2_core_audio::{
     AudioDeviceCreateIOProcIDWithBlock, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID,
     AudioDeviceStart, AudioDeviceStop, AudioHardwareCreateAggregateDevice,
@@ -30,14 +30,14 @@ use objc2_core_audio::{
     kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
     kAudioTapPropertyUID,
 };
-use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
-use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
-use objc2_foundation::{NSArray, NSMutableDictionary, NSNumber, NSString};
+use objc2_core_audio_types::{
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
+    kAudioFormatFlagIsNonInterleaved,
+};
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType};
+use objc2_foundation::{NSArray, NSNumber, NSString};
 
 use super::FrameSink;
-
-/// `kAudioFormatFlagIsNonInterleaved`
-const NON_INTERLEAVED: u32 = 1 << 5;
 
 /// Firma della callback di I/O di Core Audio.
 type IoBlock = dyn Fn(
@@ -107,8 +107,9 @@ fn process_object(pid: u32) -> Option<AudioObjectID> {
     (id != 0).then_some(id)
 }
 
-fn ns(s: &CStr) -> Retained<NSString> {
-    NSString::from_str(s.to_str().expect("chiave ASCII"))
+/// Le chiavi del dizionario sono costanti C ASCII dell'SDK.
+fn cf(key: &CStr) -> CFRetained<CFString> {
+    CFString::from_str(&key.to_string_lossy())
 }
 
 impl ProcessTap {
@@ -157,55 +158,49 @@ impl ProcessTap {
                     .map_err(|s| anyhow::anyhow!("formato del tap: OSStatus {s}"))?;
             let channels = format.mChannelsPerFrame.max(1);
             let rate = format.mSampleRate as u32;
-            let interleaved = format.mFormatFlags & NON_INTERLEAVED == 0;
+            let interleaved = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0;
             tracing::info!(rate, channels, interleaved, "formato del tap");
 
             // Dispositivo aggregato privato che contiene solo il tap.
-            let sub_tap = NSMutableDictionary::<NSString, AnyObject>::new();
-            let tap_uid_ns: &NSString = &*(&*tap_uid as *const CFString as *const NSString);
-            sub_tap.insert(&*ns(kAudioSubTapUIDKey), tap_uid_ns.as_ref());
-            sub_tap.insert(
-                &*ns(kAudioSubTapDriftCompensationKey),
-                NSNumber::new_bool(true).as_ref(),
+            let yes: &CFType = CFBoolean::new(true);
+            let sub_tap = CFDictionary::<CFString, CFType>::from_slices(
+                &[
+                    &cf(kAudioSubTapUIDKey),
+                    &cf(kAudioSubTapDriftCompensationKey),
+                ],
+                &[&tap_uid, yes],
             );
-            let taps = NSArray::from_retained_slice(&[sub_tap.into_super()]);
-
-            let desc = NSMutableDictionary::<NSString, AnyObject>::new();
-            let uid = format!("playout-web-tap-{}-{tap}", std::process::id());
-            desc.insert(
-                &*ns(kAudioAggregateDeviceNameKey),
-                NSString::from_str("Playout web tap").as_ref(),
+            let taps = CFArray::from_objects(&[&*sub_tap]);
+            let name = CFString::from_static_str("Playout web tap");
+            let uid = CFString::from_str(&format!("playout-web-tap-{}-{tap}", std::process::id()));
+            let desc = CFDictionary::<CFString, CFType>::from_slices(
+                &[
+                    &cf(kAudioAggregateDeviceNameKey),
+                    &cf(kAudioAggregateDeviceUIDKey),
+                    &cf(kAudioAggregateDeviceIsPrivateKey),
+                    &cf(kAudioAggregateDeviceTapAutoStartKey),
+                    &cf(kAudioAggregateDeviceTapListKey),
+                ],
+                &[&name, &uid, yes, yes, &taps],
             );
-            desc.insert(
-                &*ns(kAudioAggregateDeviceUIDKey),
-                NSString::from_str(&uid).as_ref(),
-            );
-            desc.insert(
-                &*ns(kAudioAggregateDeviceIsPrivateKey),
-                NSNumber::new_bool(true).as_ref(),
-            );
-            desc.insert(
-                &*ns(kAudioAggregateDeviceTapAutoStartKey),
-                NSNumber::new_bool(true).as_ref(),
-            );
-            desc.insert(&*ns(kAudioAggregateDeviceTapListKey), taps.as_ref());
-            let cf_desc: &CFDictionary = &*(&*desc
-                as *const NSMutableDictionary<NSString, AnyObject>
-                as *const CFDictionary);
 
             let mut device: AudioObjectID = 0;
-            let status = AudioHardwareCreateAggregateDevice(cf_desc, NonNull::from(&mut device));
+            let status =
+                AudioHardwareCreateAggregateDevice(desc.as_opaque(), NonNull::from(&mut device));
             if status != 0 {
                 bail!("creazione del dispositivo aggregato: OSStatus {status}");
             }
 
+            // Buffer per l'interleaving, allocato una volta: niente allocazioni nel
+            // thread audio a regime.
+            let scratch = RefCell::new(Vec::<f32>::new());
             let block = RcBlock::new(
                 move |_now: NonNull<AudioTimeStamp>,
                       input: NonNull<AudioBufferList>,
                       _in_time: NonNull<AudioTimeStamp>,
                       _output: NonNull<AudioBufferList>,
                       _out_time: NonNull<AudioTimeStamp>| {
-                    deliver(&*sink, input, channels, rate, interleaved);
+                    deliver(&*sink, input, channels, rate, interleaved, &scratch);
                 },
             );
             let mut proc_id: AudioDeviceIOProcID = None;
@@ -235,38 +230,42 @@ impl ProcessTap {
     }
 }
 
-/// Converte i buffer del tap in campioni interleaved e li passa al sink.
+/// Passa al sink i campioni del tap, interleaved.
 fn deliver(
     sink: &dyn FrameSink,
     input: NonNull<AudioBufferList>,
     channels: u32,
     rate: u32,
     interleaved: bool,
+    scratch: &RefCell<Vec<f32>>,
 ) {
-    // SAFETY: Core Audio passa una lista valida di `mNumberBuffers` buffer contigui.
+    // SAFETY: Core Audio passa una lista valida di `mNumberBuffers` buffer contigui di f32.
     let buffers = unsafe {
         let list = input.as_ptr();
         std::slice::from_raw_parts((*list).mBuffers.as_ptr(), (*list).mNumberBuffers as usize)
     };
-    let slices: Vec<&[f32]> = buffers
-        .iter()
-        .filter(|b| !b.mData.is_null())
-        .map(|b| unsafe {
-            std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4)
-        })
-        .collect();
-    if slices.is_empty() {
-        return;
-    }
-    if interleaved || slices.len() == 1 {
-        sink.on_audio(slices[0], if interleaved { channels } else { 1 }, rate);
-    } else {
-        let frames = slices.iter().map(|s| s.len()).min().unwrap_or(0);
-        let mut out = Vec::with_capacity(frames * slices.len());
-        for i in 0..frames {
-            out.extend(slices.iter().map(|s| s[i]));
+    let samples = |b: &AudioBuffer| -> &[f32] {
+        if b.mData.is_null() {
+            return &[];
         }
-        sink.on_audio(&out, slices.len() as u32, rate);
+        unsafe { std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4) }
+    };
+    match buffers {
+        [] => {}
+        [only] => sink.on_audio(samples(only), if interleaved { channels } else { 1 }, rate),
+        planar => {
+            let n = planar.len();
+            let frames = planar.iter().map(|b| samples(b).len()).min().unwrap_or(0);
+            let mut out = scratch.borrow_mut();
+            out.clear();
+            out.resize(frames * n, 0.0);
+            for (c, b) in planar.iter().enumerate() {
+                for (i, &v) in samples(b)[..frames].iter().enumerate() {
+                    out[i * n + c] = v;
+                }
+            }
+            sink.on_audio(&out, n as u32, rate);
+        }
     }
 }
 

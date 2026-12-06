@@ -2,10 +2,18 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+# Un push nuovo sullo stesso ramo annulla l'esecuzione precedente.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
   GSTREAMER_VERSION: "1.28.9"
 
 jobs:
@@ -22,6 +30,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+
+      # Prima dell'installazione di GStreamer: un errore di formattazione esce subito.
+      - name: Formattazione
+        run: cargo fmt --all --check
 
       - uses: Swatinem/rust-cache@v2
 
@@ -45,9 +57,6 @@ jobs:
           choco install pkgconfiglite -y --no-progress
           "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-
-      - name: Formattazione
-        run: cargo fmt --all --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -70,9 +70,7 @@ impl WinCapture {
         config: CaptureConfig,
         sink: Arc<dyn FrameSink>,
     ) -> anyhow::Result<Self> {
-        let CaptureTarget::RawHandle(hwnd) = *target else {
-            bail!("su Windows la finestra si indica con il suo HWND");
-        };
+        let hwnd = target.hwnd;
         if config.audio {
             tracing::warn!("audio delle pagine non ancora catturato su Windows");
         }
