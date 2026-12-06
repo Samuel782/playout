@@ -62,11 +62,12 @@ fn media() -> &'static Media {
 
 fn render(description: &str, out: &Path) {
     playout_engine::init().unwrap();
-    let p = gst::parse::launch(&format!(
-        "{description} ! filesink location=\"{}\"",
-        out.display()
-    ))
-    .unwrap();
+    // Il percorso va come proprietà: nel testo della pipeline le `\` di Windows sono escape.
+    let p = gst::parse::launch(&format!("{description} ! filesink name=out"))
+        .unwrap()
+        .downcast::<gst::Bin>()
+        .unwrap();
+    p.by_name("out").unwrap().set_property("location", out);
     p.set_state(gst::State::Playing).unwrap();
     let bus = p.bus().unwrap();
     let msg = bus
