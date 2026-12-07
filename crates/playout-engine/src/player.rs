@@ -3,8 +3,10 @@
 //!
 //! ```text
 //! uridecodebin3 ─ video ─ videoconvertscale (letterbox) ─ caps ─ [imagefreeze] ─ intersink
-//!               └ audio ─ fakesink   (l'audio arriva nella Fase 2)
+//!               └ audio ─ audioconvert ─ audioresample ─ caps ─ volume ─ intersink (-audio)
 //! ```
+//!
+//! Flussi in più (secondo audio, sottotitoli) finiscono in un `fakesink`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +18,7 @@ use gstreamer as gst;
 use playout_core::config::OutputFormat;
 
 use crate::bus;
-use crate::output::raw_caps;
+use crate::output::{AUDIO_CAPS, audio_producer, raw_caps};
 
 const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif"];
 const PREROLL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +68,7 @@ impl Player {
     pub(crate) fn open(
         path: &Path,
         format: OutputFormat,
+        volume: f64,
         on_msg: impl Fn(u64, PlayerMsg) + Send + 'static,
     ) -> Result<Self> {
         let path = path
@@ -85,20 +88,19 @@ impl Player {
         } else {
             String::new()
         };
-        let video = gst::parse::bin_from_description(
-            &format!(
-                "videoconvertscale add-borders=true n-threads=0 ! {caps} ! {freeze}\
-                 intersink name=out sync=true producer-name={producer}",
-                caps = raw_caps(format),
-            ),
-            true,
-        )
-        .context("creazione del ramo video")?;
-        // Niente EOS verso l'uscita: alla fine della clip decide il canale (hold o nero).
-        video
-            .by_name("out")
-            .context("intersink mancante")?
-            .set_property("event-types", gst::Array::new(Vec::<i32>::new()));
+        let video = branch(&format!(
+            "videoconvertscale add-borders=true n-threads=0 ! {caps} ! {freeze}\
+             intersink name=out sync=true producer-name={producer}",
+            caps = raw_caps(format),
+        ))?;
+        // Il ramo audio si crea solo se la clip ha l'audio: un sink senza dati bloccherebbe
+        // il preroll (immagini, video muti).
+        let audio = format!(
+            "audioconvert ! audioresample ! {AUDIO_CAPS} ! volume name=volume volume={volume} \
+             ! intersink name=out sync=true producer-name={audio}",
+            audio = audio_producer(&producer),
+            volume = volume.clamp(0.0, 10.0),
+        );
 
         let decode = gst::ElementFactory::make("uridecodebin3")
             .property("uri", uri.as_str())
@@ -116,15 +118,18 @@ impl Player {
         let pipeline_weak = pipeline.downgrade();
         decode.connect_pad_added(move |_, pad| {
             let name = pad.name();
+            let Some(pipeline) = pipeline_weak.upgrade() else {
+                return;
+            };
             let result = if name.starts_with("video") && !video_sink.is_linked() {
                 pad.link(&video_sink)
                     .map(|_| ())
                     .map_err(anyhow::Error::from)
-            } else if let Some(pipeline) = pipeline_weak.upgrade() {
-                // Audio e flussi in più: scartati, ma in tempo reale per non bloccare.
-                discard(&pipeline, pad)
+            } else if name.starts_with("audio") && pipeline.by_name("volume").is_none() {
+                attach(&pipeline, pad, &audio)
             } else {
-                Ok(())
+                // Flussi in più: scartati, ma in tempo reale per non bloccare.
+                attach(&pipeline, pad, "fakesink sync=true")
             };
             if let Err(e) = result {
                 tracing::warn!(pad = %name, "collegamento fallito: {e:#}");
@@ -184,6 +189,13 @@ impl Player {
         Ok(())
     }
 
+    /// Volume della clip (1.0 = invariato). Senza audio non fa niente.
+    pub(crate) fn set_volume(&self, volume: f64) {
+        if let Some(v) = self.pipeline().by_name("volume") {
+            v.set_property("volume", volume.clamp(0.0, 10.0));
+        }
+    }
+
     pub(crate) fn seek(&self, position: Duration) -> Result<()> {
         self.pipeline()
             .seek_simple(
@@ -201,12 +213,22 @@ impl Drop for Player {
     }
 }
 
-fn discard(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<()> {
-    let sink = gst::ElementFactory::make("fakesink")
-        .property("sync", true)
-        .build()?;
-    pipeline.add(&sink)?;
-    sink.sync_state_with_parent()?;
-    pad.link(&sink.static_pad("sink").context("fakesink senza pad")?)?;
+/// Crea un bin da una descrizione, con l'ingresso libero come pad `sink`.
+fn branch(description: &str) -> Result<gst::Bin> {
+    let bin = gst::parse::bin_from_description(description, true)
+        .with_context(|| format!("ramo non valido: {description}"))?;
+    // Niente EOS verso l'uscita: alla fine della clip decide il canale (hold o nero).
+    if let Some(out) = bin.by_name("out") {
+        out.set_property("event-types", gst::Array::new(Vec::<i32>::new()));
+    }
+    Ok(bin)
+}
+
+/// Aggiunge un ramo alla pipeline già avviata e ci collega `pad`.
+fn attach(pipeline: &gst::Pipeline, pad: &gst::Pad, description: &str) -> Result<()> {
+    let bin = branch(description)?;
+    pipeline.add(&bin)?;
+    bin.sync_state_with_parent()?;
+    pad.link(&bin.static_pad("sink").context("ramo senza ingresso")?)?;
     Ok(())
 }

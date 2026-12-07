@@ -16,6 +16,50 @@ pub struct Config {
     pub output: OutputFormat,
     /// Porta del server di controllo (Fase 4).
     pub server_port: u16,
+    pub ndi: NdiConfig,
+    pub audio: AudioConfig,
+}
+
+/// Uscita NDI.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NdiConfig {
+    pub enabled: bool,
+    /// Nome della sorgente; in OBS appare come `MACCHINA (nome)`.
+    pub name: String,
+}
+
+/// Uscita su scheda audio.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioConfig {
+    pub enabled: bool,
+    /// Nome o id della scheda (`playout audio-devices`); vuoto = scheda di default.
+    pub device: String,
+    /// Canali della scheda (da 1) per sinistro e destro.
+    pub channels: [u32; 2],
+    /// Ritardo (positivo) o anticipo (negativo) in ms, per allinearla alle altre uscite.
+    pub offset_ms: i64,
+}
+
+impl Default for NdiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "Playout".into(),
+        }
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            device: String::new(),
+            channels: [1, 2],
+            offset_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -32,6 +76,8 @@ impl Default for Config {
         Self {
             output: OutputFormat::default(),
             server_port: 7480,
+            ndi: NdiConfig::default(),
+            audio: AudioConfig::default(),
         }
     }
 }
@@ -90,6 +136,19 @@ mod tests {
             }
         );
         assert_eq!(c.server_port, 7480);
+    }
+
+    #[test]
+    fn uscite() {
+        let c = Config::from_toml(
+            "[ndi]\nenabled = true\n[audio]\ndevice = \"MOTU\"\nchannels = [3, 4]\n",
+        )
+        .unwrap();
+        assert!(c.ndi.enabled);
+        assert_eq!(c.ndi.name, "Playout");
+        assert_eq!(c.audio.device, "MOTU");
+        assert_eq!(c.audio.channels, [3, 4]);
+        assert!(c.audio.enabled);
     }
 
     #[test]

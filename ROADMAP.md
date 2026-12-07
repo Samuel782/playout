@@ -146,8 +146,6 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
     orologio di sistema per tutte le pipeline). Senza, il sink vero scarta tutto per QoS.
   - Un `intersink` appena creato cancella le iscrizioni al producer `default` (plugin 0.15):
     l'uscita parte con un nome suo.
-  - In Fase 2, con un sink audio che fornisce l'orologio, bisogna tenere un solo orologio
-    per uscita e player.
 - *Misure su Mac M2 (6/12/2026, `playout bench`):* tutte le clip di prova (H.264, HEVC,
   ProRes; 1080p50, 2160p50, 4:3 a 25p, PNG, JPG) vanno a ritmo pieno sia in uscita 1080p50
   sia 2160p50, senza frame scartati. Buco massimo di solito 24–30 ms, qualche picco a
@@ -155,13 +153,35 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
   4K: ~1,2 core (scaling su CPU). In finestra (`glimagesink`) 4K a ~48 fps, 0 scartati.
 - *Aperti:* prova fullscreen su schermo esterno/HDMI da parte dell'operatore; Windows
   (`d3d11videosink` su HWND) mai provato su hardware; l'audio delle clip è scartato fino
-  alla Fase 2; frame rate frazionari (29,97/59,94) non ancora gestiti nel formato.
+  alla Fase 2 (fatto); frame rate frazionari (29,97/59,94) non ancora gestiti nel formato.
 
-### Fase 2 — Uscite NDI e audio
+### Fase 2 — Uscite NDI e audio *(fatta su Mac; da provare con OBS e su Windows)*
 - Trait `Output`; uscita NDI (video + audio); uscita audio su device con selezione dei canali.
 - Metering audio (VU) esposto come eventi.
 - ✅ *Fatto quando:* OBS riceve la sorgente NDI con audio e lo stesso audio esce dalla
   scheda fisica, in sync.
+- *Com'è fatto:* l'audio delle clip va all'uscita con un secondo `intersink` (`<clip>-audio`)
+  e entra in un `audiomixer` su silenzio live (48 kHz, F32, stereo), come il video nel
+  compositor. Il take cambia insieme video e audio; nero e hold sono silenzio. Dopo
+  compositor e mixer ci sono due `tee`: ogni uscita (`OutputTarget`) aggancia il suo bin
+  (`VideoWindow`, `Ndi`, `AudioDevice`, probe per i test). NDI usa `ndisinkcombiner`, che
+  mette in ogni frame l'audio dello stesso intervallo. La scheda audio smista sinistro e
+  destro sui canali scelti con la matrice di `audioconvert`. `level` manda `Event::Levels`
+  ogni 50 ms. Volume per clip e master.
+- *Da sapere:*
+  - Un solo orologio (quello di sistema) per uscita e player; la scheda audio gli va dietro.
+  - Su macOS il plugin NDI non trova da solo il runtime in `/usr/local/lib`: il motore
+    imposta `NDI_RUNTIME_DIR_V6`.
+  - Il ramo audio del player nasce solo se la clip ha audio: un sink senza dati bloccherebbe
+    il preroll.
+  - L'audio si apre subito al take, il video al primo frame nuovo: così l'inizio dell'audio
+    non si perde.
+  - Dal comando all'uscita passano ~150 ms (latenza della pipeline di uscita).
+- *Misure su Mac M2 (7/12/2026):* scarto A/V nei probe sotto un frame; via NDI (ricevitore
+  nello stesso processo) ~3 ms. Costo NDI: ~0,5 core a 1080p50, ~0,7 core a 2160p50, 0 frame
+  scartati.
+- *Aperti:* prova con OBS e con una scheda multicanale vera; allineamento scheda/NDI in
+  sala (`offset_ms`); Windows (`wasapi2sink`, NDI) mai provato su hardware.
 
 ### Fase 3 — Progetto, ingest e preflight
 - Modello dati completo in `playout-core` e persistenza della cartella progetto.

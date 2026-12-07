@@ -1,43 +1,71 @@
-//! Prova del canale senza finestra: l'uscita va in un probe che legge la luma dei pixel.
+//! Prova del canale senza finestra: l'uscita va in probe che leggono la luma dei pixel e il
+//! livello dell'audio.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use playout_core::config::OutputFormat;
-use playout_engine::{Channel, EndAction, Event, OutputSink};
+use playout_engine::{AudioProbe, Channel, EndAction, Event, OutputTarget, VideoProbe};
 
 const W: u32 = 320;
 const H: u32 = 180;
 const NERO: u8 = 16;
 
-/// Luma al centro e sul bordo sinistro dell'ultimo frame in uscita.
+/// Luma al centro e sul bordo sinistro dell'ultimo frame in uscita, livello dell'ultimo
+/// blocco audio.
 #[derive(Default)]
 struct Pixels {
     center: AtomicU8,
     left: AtomicU8,
+    /// Valore RMS (lineare, bit di un f32).
+    rms: AtomicU32,
+}
+
+impl Pixels {
+    fn center(&self) -> u8 {
+        self.center.load(Ordering::Relaxed)
+    }
+
+    fn rms(&self) -> f32 {
+        f32::from_bits(self.rms.load(Ordering::Relaxed))
+    }
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+const FORMAT: OutputFormat = OutputFormat {
+    width: W,
+    height: H,
+    fps: 25,
+};
+
+fn probes(px: &Arc<Pixels>) -> Vec<Box<dyn OutputTarget>> {
+    let video = px.clone();
+    let audio = px.clone();
+    vec![
+        Box::new(VideoProbe(Arc::new(move |data: &[u8]| {
+            let row = (H / 2 * W) as usize;
+            video
+                .center
+                .store(data[row + W as usize / 2], Ordering::Relaxed);
+            video.left.store(data[row + 5], Ordering::Relaxed);
+        }))),
+        Box::new(AudioProbe(Arc::new(move |samples: &[f32]| {
+            audio.rms.store(rms(samples).to_bits(), Ordering::Relaxed);
+        }))),
+    ]
 }
 
 fn channel() -> (Channel, Receiver<Event>, Arc<Pixels>) {
     let px = Arc::new(Pixels::default());
-    let probe = px.clone();
-    let sink = OutputSink::Probe(Arc::new(move |data: &[u8]| {
-        let row = (H / 2 * W) as usize;
-        probe
-            .center
-            .store(data[row + W as usize / 2], Ordering::Relaxed);
-        probe.left.store(data[row + 5], Ordering::Relaxed);
-    }));
-    let format = OutputFormat {
-        width: W,
-        height: H,
-        fps: 25,
-    };
-    let (ch, rx) = Channel::new(format, sink).expect("canale");
+    let (ch, rx) = Channel::new(FORMAT, probes(&px)).expect("canale");
     ch.start().expect("avvio");
     (ch, rx, px)
 }
@@ -80,12 +108,14 @@ fn render(description: &str, out: &Path) {
     p.set_state(gst::State::Null).unwrap();
 }
 
-/// Clip bianca 16:9 di un secondo.
+/// Clip bianca 16:9 di un secondo, con un tono a 440 Hz (RMS ~0,35).
 fn white_clip(dir: &Path) -> PathBuf {
     let out = dir.join("bianco.avi");
     render(
-        "videotestsrc num-buffers=25 pattern=white \
-         ! video/x-raw,width=640,height=360,framerate=25/1 ! jpegenc ! avimux",
+        "audiotestsrc num-buffers=25 samplesperbuffer=1920 wave=sine volume=0.5 \
+         ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! mux. \
+         videotestsrc num-buffers=25 pattern=white \
+         ! video/x-raw,width=640,height=360,framerate=25/1 ! jpegenc ! avimux name=mux",
         &out,
     );
     out
@@ -190,7 +220,9 @@ fn pausa_seek_e_nero() {
         frames >= 8,
         "la clip scorre: {frames} frame in 400 ms a 25 fps"
     );
-    assert_eq!(ch.sink_stats().dropped, 0, "nessun frame scartato dal sink");
+    for (name, s) in ch.sink_stats() {
+        assert_eq!(s.dropped, 0, "{name}: nessun buffer scartato dal sink");
+    }
     ch.pause().unwrap();
     settle();
     let pos = ch.status().position.unwrap();
@@ -243,4 +275,87 @@ fn file_mancante_e_un_errore() {
             .is_err()
     );
     assert!(ch.take().is_err(), "niente da mandare in onda");
+}
+
+const SILENZIO: f32 = 0.01;
+
+#[test]
+fn audio_segue_la_clip() {
+    let clip = &media().clip;
+    let (ch, rx, px) = channel();
+    settle();
+    assert!(px.rms() < SILENZIO, "all'avvio silenzio: {}", px.rms());
+
+    ch.cue(clip, EndAction::Hold).unwrap();
+    settle();
+    assert!(px.rms() < SILENZIO, "il cue non si sente");
+
+    ch.take().unwrap();
+    settle();
+    assert!(px.rms() > 0.2, "tono in onda: {}", px.rms());
+    let levels = wait_for(&rx, |e| matches!(e, Event::Levels(l) if l.rms[0] > -20.0));
+    let Event::Levels(l) = levels else {
+        unreachable!()
+    };
+    assert_eq!(l.rms.len(), 2, "stereo");
+
+    ch.set_volume(0.0).unwrap();
+    settle();
+    assert!(px.rms() < SILENZIO, "volume della clip a zero");
+    ch.set_volume(1.0).unwrap();
+    ch.set_master_volume(0.0);
+    settle();
+    assert!(px.rms() < SILENZIO, "master a zero");
+    ch.set_master_volume(1.0);
+
+    // La clip dura un secondo: si riparte dall'inizio per le prove successive.
+    ch.seek(Duration::ZERO).unwrap();
+    ch.black().unwrap();
+    settle();
+    assert!(px.rms() < SILENZIO, "nero = silenzio");
+    // Eventi vecchi via: la clip era già finita una volta prima del seek.
+    while rx.try_recv().is_ok() {}
+    ch.resume().unwrap();
+    settle();
+    assert!(px.rms() > 0.2, "dopo il nero torna l'audio");
+
+    wait_for(&rx, |e| matches!(e, Event::Ended { .. }));
+    settle();
+    assert!(px.rms() < SILENZIO, "hold: frame fermo, audio muto");
+    assert!(px.center() > 200);
+}
+
+/// Video e audio della clip partono insieme: si misura quando il probe video vede il
+/// bianco e quando quello audio sente il tono (entrambi i sink vanno a tempo d'orologio).
+#[test]
+fn video_e_audio_in_sync() {
+    let clip = &media().clip;
+    let px = Arc::new(Pixels::default());
+    let t0 = Instant::now();
+    let first_video = Arc::new(std::sync::OnceLock::<Duration>::new());
+    let first_audio = Arc::new(std::sync::OnceLock::<Duration>::new());
+    let (v, a) = (first_video.clone(), first_audio.clone());
+    let mut outputs = probes(&px);
+    outputs.push(Box::new(VideoProbe(Arc::new(move |data: &[u8]| {
+        if data[(H / 2 * W + W / 2) as usize] > 200 {
+            let _ = v.set(t0.elapsed());
+        }
+    }))));
+    outputs.push(Box::new(AudioProbe(Arc::new(move |samples: &[f32]| {
+        if rms(samples) > 0.2 {
+            let _ = a.set(t0.elapsed());
+        }
+    }))));
+    let (ch, rx) = Channel::new(FORMAT, outputs).unwrap();
+    ch.start().unwrap();
+    settle();
+    ch.cue(clip, EndAction::Hold).unwrap();
+    ch.take().unwrap();
+    wait_for(&rx, |e| matches!(e, Event::Ended { .. }));
+    let (v, a) = (*first_video.get().unwrap(), *first_audio.get().unwrap());
+    let diff = v.abs_diff(a);
+    assert!(
+        diff <= Duration::from_millis(60),
+        "video a {v:?}, audio a {a:?}: scarto {diff:?}"
+    );
 }

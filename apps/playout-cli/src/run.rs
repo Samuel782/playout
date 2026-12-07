@@ -3,11 +3,16 @@
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use playout_core::Config;
 use playout_core::config::OutputFormat;
-use playout_engine::{Channel, EndAction, Event, OutputSink, Status};
+use playout_engine::{
+    AudioDevice, AudioLevels, Channel, ClipOptions, EndAction, Event, Ndi, OutputTarget, Status,
+    VideoProbe, VideoWindow,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tao::dpi::LogicalSize;
 use tao::event::{Event as WinEvent, WindowEvent};
@@ -22,23 +27,96 @@ pub struct RunArgs {
     /// Finestra normale invece del fullscreen (per le prove).
     #[arg(long)]
     windowed: bool,
+    /// Nessuna finestra: solo le altre uscite (NDI, scheda audio).
+    #[arg(long, conflicts_with = "windowed")]
+    no_window: bool,
     /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
     #[arg(long, value_parser = crate::parse_format)]
     format: Option<OutputFormat>,
+    #[command(flatten)]
+    outputs: OutputArgs,
     /// Clip da preparare subito.
     file: Option<PathBuf>,
 }
 
+/// Uscite NDI e audio: i flag vincono sulla configurazione.
+#[derive(clap::Args)]
+pub struct OutputArgs {
+    /// Uscita NDI, con il nome dato (default dalla configurazione, o "Playout").
+    #[arg(long, num_args = 0..=1, value_name = "NOME")]
+    ndi: Option<Option<String>>,
+    /// Scheda audio (nome, parte del nome o id da `playout audio-devices`).
+    #[arg(long, value_name = "SCHEDA")]
+    audio_device: Option<String>,
+    /// Canali della scheda per sinistro e destro, es. 3,4.
+    #[arg(long, value_name = "L,R", value_parser = parse_channels)]
+    audio_channels: Option<(u32, u32)>,
+    /// Ritardo della scheda audio in ms (negativo = anticipo), per allinearla a OBS.
+    #[arg(long, value_name = "MS", allow_negative_numbers = true)]
+    audio_offset: Option<i64>,
+    /// Nessuna uscita su scheda audio.
+    #[arg(long, conflicts_with_all = ["audio_device", "audio_channels", "audio_offset"])]
+    no_audio: bool,
+}
+
+impl OutputArgs {
+    /// Uscite NDI e audio. `audio_default`: la scheda audio c'è anche senza flag, se la
+    /// configurazione la abilita.
+    fn targets(&self, config: &Config, audio_default: bool) -> Vec<Box<dyn OutputTarget>> {
+        let mut targets: Vec<Box<dyn OutputTarget>> = Vec::new();
+        let ndi = match &self.ndi {
+            Some(name) => Some(name.clone().unwrap_or_else(|| config.ndi.name.clone())),
+            None => config.ndi.enabled.then(|| config.ndi.name.clone()),
+        };
+        if let Some(name) = ndi {
+            targets.push(Box::new(Ndi { name }));
+        }
+        let asked = self.audio_device.is_some()
+            || self.audio_channels.is_some()
+            || self.audio_offset.is_some();
+        if !self.no_audio && (asked || (audio_default && config.audio.enabled)) {
+            let a = &config.audio;
+            let device = self
+                .audio_device
+                .clone()
+                .or_else(|| (!a.device.is_empty()).then(|| a.device.clone()));
+            let channels = self
+                .audio_channels
+                .or_else(|| (a.channels != [1, 2]).then_some((a.channels[0], a.channels[1])));
+            targets.push(Box::new(AudioDevice {
+                device,
+                channels,
+                offset_ms: self.audio_offset.unwrap_or(a.offset_ms),
+            }));
+        }
+        targets
+    }
+}
+
+/// `3,4` → (3, 4).
+fn parse_channels(s: &str) -> Result<(u32, u32)> {
+    let (l, r) = s.split_once(',').context("atteso L,R, es. 3,4")?;
+    let (l, r): (u32, u32) = (l.trim().parse()?, r.trim().parse()?);
+    if l == 0 || r == 0 {
+        bail!("i canali partono da 1");
+    }
+    Ok((l, r))
+}
+
 const HELP: &str = "\
 Comandi:
-  load <file> [black]   prepara una clip o un'immagine (black = nero alla fine)
+  load <file> [black] [vol=0.8]
+                        prepara una clip o un'immagine (black = nero alla fine)
   play                  manda in onda la clip pronta, o riprende dopo pausa/nero
   pause                 pausa (resta il frame)
   seek <s | m:ss>       salta a una posizione
   black                 nero subito (la clip resta in pausa)
   stop                  toglie la clip, nero
+  vol <v>               volume della clip in onda (1 = invariato)
+  master <v>            volume generale
+  vu                    accende/spegne i livelli audio
   status                stato del canale
-  stats                 frame mostrati e scartati dall'uscita
+  stats                 buffer mostrati e scartati da ogni uscita
   quit                  esce";
 
 /// Elenca gli schermi collegati.
@@ -56,13 +134,40 @@ pub fn screens() {
     }
 }
 
-/// Manda in onda ogni file su un'uscita senza finestra e stampa le misure.
-pub fn bench(format: OutputFormat, files: &[PathBuf]) -> Result<()> {
-    let (ch, events) = Channel::new(format, OutputSink::Probe(Arc::new(|_: &[u8]| {})))?;
+/// Elenca le schede audio di uscita.
+pub fn audio_devices() -> Result<()> {
+    for d in playout_engine::audio_devices()? {
+        println!(
+            "{}{}  ({} canali){}",
+            d.name,
+            d.id.map_or(String::new(), |id| format!("  id {id}")),
+            d.channels,
+            if d.is_default { "  [default]" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// Manda in onda ogni file senza finestra (più NDI o scheda audio, se chiesti) e stampa
+/// le misure.
+pub fn bench(
+    format: OutputFormat,
+    outputs: &OutputArgs,
+    config: &Config,
+    files: &[PathBuf],
+) -> Result<()> {
+    let mut targets: Vec<Box<dyn OutputTarget>> =
+        vec![Box::new(VideoProbe(Arc::new(|_: &[u8]| {})))];
+    targets.extend(outputs.targets(config, false));
+    let labels: Vec<String> = targets.iter().map(|t| t.label()).collect();
+    let (ch, events) = Channel::new(format, targets)?;
     ch.start()?;
     println!(
-        "Uscita {}x{} @ {} fps",
-        format.width, format.height, format.fps
+        "Uscita {}x{} @ {} fps → {}",
+        format.width,
+        format.height,
+        format.fps,
+        labels.join(", ")
     );
     for file in files {
         if let Err(e) = bench_one(&ch, &events, file) {
@@ -96,15 +201,15 @@ fn bench_one(ch: &Channel, events: &std::sync::mpsc::Receiver<Event>, file: &Pat
         }
     };
     let p = ch.program_stats();
-    let s = ch.sink_stats();
+    let dropped: u64 = ch.sink_stats().iter().map(|(_, s)| s.dropped).sum();
     println!(
-        "{:<24} {:>6.1} fps clip   buco max {:>4} ms   tempo {:>5.2}s / {}   uscita scartati {}",
+        "{:<24} {:>6.1} fps clip   buco max {:>4} ms   tempo {:>5.2}s / {}   uscite scartati {}",
         file_name(file),
         p.frames as f64 / elapsed.as_secs_f64(),
         p.max_gap.as_millis(),
         elapsed.as_secs_f64(),
         duration.map_or("-".into(), |d| format!("{:.2}s", d.as_secs_f64())),
-        s.dropped,
+        dropped,
     );
     Ok(())
 }
@@ -116,25 +221,49 @@ fn file_name(p: &Path) -> String {
     )
 }
 
-pub fn run(args: RunArgs, default_format: OutputFormat) -> Result<()> {
+pub fn run(args: RunArgs, config: &Config) -> Result<()> {
     // L'evento utente `()` chiede l'uscita dal loop.
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
-    let window = build_window(&event_loop, &args)?;
+    let window = if args.no_window {
+        None
+    } else {
+        Some(build_window(&event_loop, &args)?)
+    };
 
-    let format = args.format.unwrap_or(default_format);
-    let (channel, events) = Channel::new(format, OutputSink::Window)?;
-    // SAFETY: la finestra vive fino alla fine del loop, e il canale viene chiuso prima.
-    unsafe { channel.set_window_handle(native_handle(&window)?)? };
+    let format = args.format.unwrap_or(config.output);
+    let mut targets: Vec<Box<dyn OutputTarget>> = Vec::new();
+    if window.is_some() {
+        targets.push(Box::new(VideoWindow));
+    }
+    targets.extend(args.outputs.targets(config, true));
+    if targets.is_empty() {
+        bail!("nessuna uscita: togli --no-window o aggiungi --ndi / --audio-device");
+    }
+    let labels: Vec<String> = targets.iter().map(|t| t.label()).collect();
+    let (channel, events) = Channel::new(format, targets)?;
+    if let Some(window) = &window {
+        // SAFETY: la finestra vive fino alla fine del loop, e il canale viene chiuso prima.
+        unsafe { channel.set_window_handle(native_handle(window)?)? };
+    }
     channel.start()?;
 
     println!(
-        "Uscita {}x{} @ {} fps. Scrivi `help` per i comandi.",
-        format.width, format.height, format.fps
+        "Uscita {}x{} @ {} fps → {}. Scrivi `help` per i comandi.",
+        format.width,
+        format.height,
+        format.fps,
+        labels.join(", ")
     );
 
+    let vu = Arc::new(AtomicBool::new(false));
+    let show_vu = vu.clone();
     std::thread::spawn(move || {
         for ev in events {
-            print_event(&ev);
+            match ev {
+                Event::Levels(l) if show_vu.load(Ordering::Relaxed) => print_levels(&l),
+                Event::Levels(_) => {}
+                ev => print_event(&ev),
+            }
         }
     });
 
@@ -150,7 +279,7 @@ pub fn run(args: RunArgs, default_format: OutputFormat) -> Result<()> {
         }
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            match execute(&input, line.trim()) {
+            match execute(&input, &vu, line.trim()) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::Quit) => break,
                 Err(e) => eprintln!("! {e:#}"),
@@ -220,20 +349,20 @@ enum Flow {
     Quit,
 }
 
-fn execute(ch: &Channel, line: &str) -> Result<Flow> {
+fn execute(ch: &Channel, vu: &AtomicBool, line: &str) -> Result<Flow> {
     let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
     let rest = rest.trim();
     match cmd {
         "" => {}
         "load" => {
-            let (path, action) = match rest.rsplit_once(' ') {
-                Some((p, "black")) => (p.trim(), EndAction::Black),
-                _ => (rest, EndAction::Hold),
-            };
-            if path.is_empty() {
-                bail!("uso: load <file> [black]");
-            }
-            ch.cue(&PathBuf::from(unquote(path)), action)?;
+            let (path, options) = parse_load(rest)?;
+            ch.cue(&PathBuf::from(unquote(path)), options)?;
+        }
+        "vol" => ch.set_volume(parse_volume(rest)?)?,
+        "master" => ch.set_master_volume(parse_volume(rest)?),
+        "vu" => {
+            let on = !vu.fetch_xor(true, Ordering::Relaxed);
+            println!("livelli audio {}", if on { "accesi" } else { "spenti" });
         }
         "play" => {
             if ch.has_cued() {
@@ -248,12 +377,12 @@ fn execute(ch: &Channel, line: &str) -> Result<Flow> {
         "stop" => ch.stop(),
         "status" => print_status(&ch.status()),
         "stats" => {
-            let s = ch.sink_stats();
+            for (name, s) in ch.sink_stats() {
+                println!("{name}: mostrati {}  scartati {}", s.rendered, s.dropped);
+            }
             let p = ch.program_stats();
             println!(
-                "uscita: mostrati {}  scartati {}   clip: {} frame, buco max {} ms",
-                s.rendered,
-                s.dropped,
+                "clip: {} frame, buco max {} ms",
                 p.frames,
                 p.max_gap.as_millis()
             );
@@ -263,6 +392,58 @@ fn execute(ch: &Channel, line: &str) -> Result<Flow> {
         other => bail!("comando sconosciuto: {other} (scrivi `help`)"),
     }
     Ok(Flow::Continue)
+}
+
+/// `file.mp4 [black] [vol=0.8]`: le opzioni stanno in fondo, in qualsiasi ordine.
+fn parse_load(rest: &str) -> Result<(&str, ClipOptions)> {
+    let mut options = ClipOptions::default();
+    let mut path = rest;
+    while let Some((head, last)) = path.rsplit_once(' ') {
+        if last == "black" {
+            options.end_action = EndAction::Black;
+        } else if let Some(v) = last.strip_prefix("vol=") {
+            options.volume = parse_volume(v)?;
+        } else {
+            break;
+        }
+        path = head.trim_end();
+    }
+    if path.is_empty() {
+        bail!("uso: load <file> [black] [vol=0.8]");
+    }
+    Ok((path, options))
+}
+
+fn parse_volume(s: &str) -> Result<f64> {
+    let v: f64 = s
+        .trim()
+        .parse()
+        .with_context(|| format!("volume non valido: {s:?}"))?;
+    if !(0.0..=4.0).contains(&v) {
+        bail!("volume fra 0 e 4");
+    }
+    Ok(v)
+}
+
+/// Barra per canale: da -60 a 0 dBFS, picco con `|`.
+fn print_levels(l: &AudioLevels) {
+    const WIDTH: usize = 30;
+    let pos = |db: f64| (((db + 60.0) / 60.0).clamp(0.0, 1.0) * WIDTH as f64) as usize;
+    let bars: Vec<String> = l
+        .rms
+        .iter()
+        .zip(&l.peak)
+        .map(|(&rms, &peak)| {
+            let mut bar: Vec<char> = (0..WIDTH)
+                .map(|i| if i < pos(rms) { '#' } else { ' ' })
+                .collect();
+            if let Some(c) = bar.get_mut(pos(peak).min(WIDTH - 1)) {
+                *c = '|';
+            }
+            format!("[{}] {:>5.1}", bar.into_iter().collect::<String>(), rms)
+        })
+        .collect();
+    println!("vu {}", bars.join("  "));
 }
 
 /// Toglie le virgolette messe dal terminale quando si trascina un file.
@@ -328,6 +509,7 @@ fn print_event(ev: &Event) {
             }
         ),
         Event::Error { path, message } => eprintln!("! errore su {}: {message}", path.display()),
+        Event::Levels(l) => print_levels(l),
     }
 }
 
@@ -344,6 +526,19 @@ mod tests {
         assert!(parse_time("").is_err());
         assert!(parse_time("a:10").is_err());
         assert!(parse_time("-3").is_err());
+    }
+
+    #[test]
+    fn opzioni_di_load() {
+        let (p, o) = parse_load("/a b/c.mp4 black vol=0.5").unwrap();
+        assert_eq!(p, "/a b/c.mp4");
+        assert_eq!(o.end_action, EndAction::Black);
+        assert_eq!(o.volume, 0.5);
+        let (p, o) = parse_load("c.mp4").unwrap();
+        assert_eq!((p, o), ("c.mp4", ClipOptions::default()));
+        assert!(parse_load("c.mp4 vol=9").is_err());
+        assert_eq!(parse_channels("3,4").unwrap(), (3, 4));
+        assert!(parse_channels("0,1").is_err());
     }
 
     #[test]

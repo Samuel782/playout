@@ -266,7 +266,7 @@ fn save_ppm(path: &std::path::Path, frame: &Snapshot) -> anyhow::Result<()> {
     let mut f = BufWriter::new(File::create(path)?);
     write!(f, "P6\n{} {}\n255\n", frame.width, frame.height)?;
     for row in frame.bgra.chunks(frame.stride).take(frame.height as usize) {
-        for px in row[..frame.width as usize * 4].chunks_exact(4) {
+        for px in row[..frame.width as usize * 4].as_chunks::<4>().0 {
             f.write_all(&[px[2], px[1], px[0]])?;
         }
     }

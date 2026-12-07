@@ -18,15 +18,34 @@ cargo test --workspace                     # test (motore senza finestra, con me
 cargo run -p playout-cli -- doctor         # controlla GStreamer e plugin
 cargo run -p playout-cli -- screens        # elenca gli schermi
 cargo run --release -p playout-cli -- run --screen 1 --format 1080p50
-cargo run --release -p playout-cli -- bench --format 2160p50 testmedia/*
+cargo run --release -p playout-cli -- run --ndi --audio-device "MOTU" --audio-channels 3,4
+cargo run --release -p playout-cli -- audio-devices   # schede audio di uscita
+cargo run --release -p playout-cli -- bench --format 2160p50 [--ndi] testmedia/*
 cargo run -p playout-web --example webcap  # prova webview + cattura (Fase 0)
 scripts/make-test-media.sh                 # clip di prova in testmedia/ (solo macOS)
 ```
 
-`run` apre l'uscita fullscreen sullo schermo scelto (`--windowed` per una finestra) e legge
-i comandi dal terminale: `load <file> [black]`, `play`, `pause`, `seek 1:30`, `black`,
-`stop`, `status`, `stats`, `quit`. `load` prepara la clip, `play` la manda in onda con un
-taglio; alla fine resta l'ultimo frame, oppure nero con `load <file> black`.
+`run` apre l'uscita fullscreen sullo schermo scelto (`--windowed` per una finestra,
+`--no-window` per nessuna) e legge i comandi dal terminale: `load <file> [black] [vol=0.8]`,
+`play`, `pause`, `seek 1:30`, `black`, `stop`, `vol`, `master`, `vu`, `status`, `stats`,
+`quit`. `load` prepara la clip, `play` la manda in onda con un taglio; alla fine resta
+l'ultimo frame, oppure nero con `load <file> black`.
+
+Uscite: l'audio va sulla scheda di default (`--audio-device`, `--audio-channels L,R`,
+`--audio-offset ms` per allinearla, `--no-audio` per toglierla). `--ndi [nome]` aggiunge
+una sorgente NDI con video e audio; serve il runtime NDI (NDI Tools), `doctor` dice se c'è.
+Gli stessi valori si mettono nella configurazione:
+
+```toml
+[ndi]
+enabled = true
+name = "Playout"
+
+[audio]
+device = "MOTU"
+channels = [3, 4]
+offset_ms = 0
+```
 
 `bench` manda in onda i file senza finestra e misura i frame al secondo della clip e il
 buco più lungo fra due frame.

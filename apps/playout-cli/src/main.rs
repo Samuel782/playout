@@ -27,11 +27,15 @@ enum Command {
     Doctor,
     /// Elenca gli schermi collegati.
     Screens,
+    /// Elenca le schede audio di uscita.
+    AudioDevices,
     /// Manda in onda i file senza finestra e misura la fluidità (frame/s, buco massimo).
     Bench {
         /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
         #[arg(long, value_parser = parse_format)]
         format: Option<OutputFormat>,
+        #[command(flatten)]
+        outputs: run::OutputArgs,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -46,7 +50,7 @@ pub(crate) fn parse_format(s: &str) -> anyhow::Result<OutputFormat> {
         .context("formato atteso come <altezza>p<fps>, es. 1080p50")?;
     let height: u32 = h.parse().context("altezza non valida")?;
     let fps: u32 = fps.parse().context("fps non validi")?;
-    if height == 0 || height % 9 != 0 || !(1..=120).contains(&fps) {
+    if height == 0 || !height.is_multiple_of(9) || !(1..=120).contains(&fps) {
         bail!("formato non valido: {s}");
     }
     Ok(OutputFormat {
@@ -72,8 +76,13 @@ fn main() -> anyhow::Result<()> {
             run::screens();
             Ok(())
         }
-        Command::Bench { format, files } => run::bench(format.unwrap_or(config.output), &files),
-        Command::Run(args) => run::run(args, config.output),
+        Command::AudioDevices => run::audio_devices(),
+        Command::Bench {
+            format,
+            outputs,
+            files,
+        } => run::bench(format.unwrap_or(config.output), &outputs, &config, &files),
+        Command::Run(args) => run::run(args, &config),
     }
 }
 
@@ -92,6 +101,14 @@ fn doctor(config_path: Option<PathBuf>, config: &Config) -> anyhow::Result<()> {
     for (name, found) in report.elements {
         println!("  {} {name}", if found { "✓" } else { "·" });
     }
+    println!(
+        "Runtime NDI:    {}",
+        match report.ndi_runtime {
+            Some(true) => "ok",
+            Some(false) => "mancante (installa NDI Tools / NDI Runtime)",
+            None => "plugin NDI assente",
+        }
+    );
     Ok(())
 }
 

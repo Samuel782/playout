@@ -1,43 +1,34 @@
 //! Pipeline di uscita: sempre accesa, a formato fisso.
 //!
 //! ```text
-//! videotestsrc (nero, live) ─┐
-//!                            ├─ compositor ─ caps (W×H@fps) ─ queue ─ sink
-//! intersrc (program) ─ conv ─┘
+//! videotestsrc (nero, live) ─────┐
+//!                                ├─ compositor ─ caps ─ tee video ─┬─ uscita 1
+//! intersrc (program) ─ conv ─────┘                                 ├─ uscita 2 …
+//!                                                                  └─ fakesink (ritmo)
+//! audiotestsrc (silenzio, live) ─┐
+//!                                ├─ audiomixer ─ volume ─ level ─ tee audio ─┬─ …
+//! intersrc (program audio) ──────┘                                           └─ fakesink
 //! ```
 //!
-//! Il nero di base tiene viva l'uscita anche senza clip. Il pad del program si nasconde
-//! (alpha 0) per andare in nero; se il program smette di mandare frame, il compositor
-//! continua a mostrare l'ultimo ricevuto (hold).
+//! Nero e silenzio di base tengono viva l'uscita anche senza clip. Il pad del program si
+//! nasconde (alpha 0, audio muto) per andare in nero; se il program smette di mandare
+//! frame, il compositor continua a mostrare l'ultimo ricevuto (hold).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use gst::prelude::*;
 use gst_video::prelude::*;
 use gstreamer as gst;
 use gstreamer_video as gst_video;
 use playout_core::config::OutputFormat;
 
+use crate::outputs::{AudioLevels, LEVEL_INTERVAL, OutputTarget, frame_ns};
 use crate::{bus, lock};
 
-/// Funzione che riceve ogni frame d'uscita (NV12, stride = larghezza).
-pub type FrameProbe = Arc<dyn Fn(&[u8]) + Send + Sync>;
-
-/// Dove finisce l'uscita.
-#[derive(Clone)]
-pub enum OutputSink {
-    /// Sink video della piattaforma, da agganciare a una finestra con
-    /// [`crate::Channel::set_window_handle`].
-    Window,
-    /// Nessuna finestra: ogni frame (NV12, stride = larghezza) passa alla funzione.
-    /// Per i test e le misure.
-    Probe(FrameProbe),
-}
-
-/// Frame mostrati e scartati dal sink.
+/// Frame mostrati e scartati dal sink di un'uscita.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SinkStats {
     pub rendered: u64,
@@ -79,35 +70,68 @@ pub(crate) fn raw_caps(format: OutputFormat) -> String {
     )
 }
 
+/// Formato audio interno: tutto il program audio è stereo F32 a 48 kHz.
+pub(crate) const AUDIO_CAPS: &str =
+    "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2,channel-mask=(bitmask)0x3";
+
 /// Nome iniziale del producer dell'uscita. Non usiamo `default`: ogni `intersink` appena
 /// creato fa `release("default")` e cancellerebbe l'iscrizione del nostro `intersrc`
 /// (gst-plugin-inter 0.15), che poi non si aggancia più a nessun player.
 const IDLE_PRODUCER: &str = "playout-idle";
 
+/// Nome del producer audio di un player, dato quello video (= nome della pipeline).
+pub(crate) fn audio_producer(video: &str) -> String {
+    format!("{video}-audio")
+}
+
+type Source = Arc<Mutex<Option<gst::glib::WeakRef<gst::Pipeline>>>>;
+
 pub(crate) struct Output {
     pub(crate) pipeline: gst::Pipeline,
-    intersrc: gst::Element,
+    program: gst::Element,
+    program_audio: gst::Element,
     program_pad: gst::Pad,
-    sink: gst::Element,
+    program_audio_pad: gst::Pad,
+    master: gst::Element,
+    /// Bin delle uscite, con il loro nome.
+    targets: Vec<(String, gst::Bin)>,
     meter: Arc<Mutex<ProgramMeter>>,
     /// Pipeline del player collegato: serve il suo base time per ricalcolare i tempi.
-    source: Arc<Mutex<Option<gst::glib::WeakRef<gst::Pipeline>>>>,
+    source: Source,
     /// Cresce a ogni cambio di visibilità: un reveal in attesa vale solo se è l'ultimo.
     reveal: Arc<AtomicU64>,
 }
 
 impl Output {
-    pub(crate) fn new(format: OutputFormat, sink: &OutputSink) -> Result<Self> {
+    pub(crate) fn new(
+        format: OutputFormat,
+        targets: Vec<Box<dyn OutputTarget>>,
+        on_levels: impl Fn(AudioLevels) + Send + 'static,
+    ) -> Result<Self> {
+        if targets.is_empty() {
+            bail!("serve almeno un'uscita");
+        }
         let caps = raw_caps(format);
         let fps = format.fps;
-        let frame_ns = 1_000_000_000 / u64::from(fps.max(1));
+        let frame_ns = frame_ns(format);
+        // Blocchi audio lunghi un frame: NDI e misure restano allineati al video.
+        let samples = 48_000 / fps.max(1);
+        let level_ns = LEVEL_INTERVAL.as_nanos();
         let pipeline = gst::parse::launch(&format!(
             "videotestsrc is-live=true pattern=black ! {caps},framerate={fps}/1 ! mix.sink_0 \
              intersrc name=program producer-name={IDLE} ! videoconvertscale add-borders=true ! {caps} ! mix.sink_1 \
              compositor name=mix background=black latency={frame_ns} \
-             ! {caps},framerate={fps}/1 ! queue max-size-buffers=3 ! {sink}",
-            sink = sink_description(sink),
+             ! {caps},framerate={fps}/1 ! tee name=video allow-not-linked=true \
+             video. ! queue max-size-buffers=3 ! fakesink sync=true async=false \
+             audiotestsrc is-live=true wave=silence samplesperbuffer={samples} ! {AUDIO} ! amix.sink_0 \
+             intersrc name=program_audio producer-name={IDLE_AUDIO} ! audioconvert ! audioresample ! {AUDIO} ! amix.sink_1 \
+             audiomixer name=amix latency={frame_ns} output-buffer-duration={frame_ns} ! {AUDIO} \
+             ! volume name=master ! level name=level interval={level_ns} post-messages=true \
+             ! tee name=audio allow-not-linked=true \
+             audio. ! queue max-size-time=200000000 ! fakesink sync=true async=false",
             IDLE = IDLE_PRODUCER,
+            IDLE_AUDIO = audio_producer(IDLE_PRODUCER),
+            AUDIO = AUDIO_CAPS,
         ))
         .context("creazione della pipeline di uscita")?
         .downcast::<gst::Pipeline>()
@@ -116,26 +140,39 @@ impl Output {
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
 
         let by_name = |n: &str| pipeline.by_name(n).with_context(|| format!("{n} mancante"));
-        let intersrc = by_name("program")?;
-        let sink_el = by_name("sink")?;
-        let program_pad = by_name("mix")?
-            .static_pad("sink_1")
-            .context("pad del program mancante")?;
+        let program = by_name("program")?;
+        let program_audio = by_name("program_audio")?;
+        let pad = |mixer: &str| {
+            by_name(mixer)?
+                .static_pad("sink_1")
+                .with_context(|| format!("{mixer}: pad del program mancante"))
+        };
+        let program_pad = pad("mix")?;
+        let program_audio_pad = pad("amix")?;
 
-        if let OutputSink::Probe(f) = sink {
-            let f = f.clone();
-            sink_el.connect("handoff", false, move |args| {
-                if let Ok(buffer) = args[1].get::<gst::Buffer>()
-                    && let Ok(map) = buffer.map_readable()
-                {
-                    f(map.as_slice());
+        let mut bins = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let label = target.label();
+            let bin = target
+                .build(format)
+                .with_context(|| format!("uscita {label}"))?;
+            bin.set_property("name", format!("out{i}"));
+            pipeline.add(&bin)?;
+            for kind in ["video", "audio"] {
+                if let Some(input) = bin.static_pad(kind) {
+                    let tee = by_name(kind)?
+                        .request_pad_simple("src_%u")
+                        .context("tee senza uscite libere")?;
+                    tee.link(&input)
+                        .with_context(|| format!("collegamento {kind} di {label}"))?;
                 }
-                None
-            });
+            }
+            bins.push((label, bin));
         }
 
-        let source = Arc::new(Mutex::new(None));
-        retime_program(&pipeline, &intersrc, source.clone())?;
+        let source: Source = Arc::new(Mutex::new(None));
+        retime_program(&pipeline, &program, source.clone())?;
+        retime_program(&pipeline, &program_audio, source.clone())?;
 
         let meter = Arc::new(Mutex::new(ProgramMeter::default()));
         let m = meter.clone();
@@ -144,21 +181,31 @@ impl Output {
             gst::PadProbeReturn::Ok
         });
 
-        bus::spawn("output-bus".into(), &pipeline, |msg| match msg.view() {
-            gst::MessageView::Error(e) => {
-                tracing::error!("uscita: {}", bus::text(&e.error(), e.debug()))
+        bus::spawn("output-bus".into(), &pipeline, move |msg| {
+            match msg.view() {
+                gst::MessageView::Error(e) => {
+                    tracing::error!("uscita: {}", bus::text(&e.error(), e.debug()))
+                }
+                gst::MessageView::Warning(w) => {
+                    tracing::warn!("uscita: {}", bus::text(&w.error(), w.debug()))
+                }
+                gst::MessageView::Element(e) => {
+                    if let Some(levels) = e.structure().and_then(parse_levels) {
+                        on_levels(levels);
+                    }
+                }
+                _ => {}
             }
-            gst::MessageView::Warning(w) => {
-                tracing::warn!("uscita: {}", bus::text(&w.error(), w.debug()))
-            }
-            _ => {}
         })?;
 
         Ok(Self {
+            master: by_name("master")?,
             pipeline,
-            intersrc,
+            program,
+            program_audio,
             program_pad,
-            sink: sink_el,
+            program_audio_pad,
+            targets: bins,
             meter,
             source,
             reveal: Arc::new(AtomicU64::new(0)),
@@ -171,6 +218,7 @@ impl Output {
         self.reveal.fetch_add(1, Ordering::SeqCst);
         self.program_pad
             .set_property("alpha", if visible { 1.0f64 } else { 0.0 });
+        self.program_audio_pad.set_property("mute", !visible);
     }
 
     /// Scopre il program quando arriva il prossimo frame sul suo ingresso, a meno che nel
@@ -178,6 +226,9 @@ impl Output {
     pub(crate) fn show_program_on_next_frame(&self) {
         let ticket = self.reveal.fetch_add(1, Ordering::SeqCst) + 1;
         let reveal = self.reveal.clone();
+        // L'audio si apre subito: del player precedente non arriva più niente, e aspettare
+        // il primo frame farebbe perdere l'inizio dell'audio nuovo.
+        self.program_audio_pad.set_property("mute", false);
         self.program_pad
             .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
                 if reveal.load(Ordering::SeqCst) == ticket {
@@ -191,7 +242,15 @@ impl Output {
     /// `pipeline` è quella del player: il suo nome è il nome del producer.
     pub(crate) fn set_producer(&self, pipeline: &gst::Pipeline) {
         *lock(&self.source) = Some(pipeline.downgrade());
-        self.intersrc.set_property("producer-name", pipeline.name());
+        let name = pipeline.name();
+        self.program.set_property("producer-name", &name);
+        self.program_audio
+            .set_property("producer-name", audio_producer(&name));
+    }
+
+    /// Volume generale del program (1.0 = invariato).
+    pub(crate) fn set_master_volume(&self, volume: f64) {
+        self.master.set_property("volume", volume.clamp(0.0, 10.0));
     }
 
     /// # Safety
@@ -199,9 +258,11 @@ impl Output {
     /// vita dell'uscita.
     pub(crate) unsafe fn set_window_handle(&self, handle: usize) -> Result<()> {
         let overlay = self
-            .sink
-            .dynamic_cast_ref::<gst_video::VideoOverlay>()
-            .context("il sink non accetta una finestra esterna")?;
+            .targets
+            .iter()
+            .flat_map(|(_, bin)| bin.iterate_recurse().into_iter().flatten())
+            .find_map(|e| e.dynamic_cast::<gst_video::VideoOverlay>().ok())
+            .context("nessuna uscita accetta una finestra")?;
         // SAFETY: garantito dal chiamante.
         unsafe { overlay.set_window_handle(handle) };
         Ok(())
@@ -216,25 +277,45 @@ impl Output {
         *lock(&self.meter) = ProgramMeter::default();
     }
 
-    pub(crate) fn stats(&self) -> SinkStats {
-        // Il sink può essere un bin (glimagesink, autovideosink): le statistiche stanno
-        // nel primo elemento interno che le espone.
-        let has_stats = |e: &gst::Element| e.find_property("stats").is_some();
-        let sink = if has_stats(&self.sink) {
-            Some(self.sink.clone())
-        } else {
-            self.sink
-                .downcast_ref::<gst::Bin>()
-                .and_then(|bin| bin.iterate_recurse().into_iter().flatten().find(has_stats))
-        };
-        let Some(s) = sink.map(|s| s.property::<gst::Structure>("stats")) else {
-            return SinkStats::default();
-        };
-        SinkStats {
-            rendered: s.get("rendered").unwrap_or(0),
-            dropped: s.get("dropped").unwrap_or(0),
-        }
+    /// Statistiche del sink di ogni uscita.
+    pub(crate) fn stats(&self) -> Vec<(String, SinkStats)> {
+        self.targets
+            .iter()
+            .map(|(label, bin)| (label.clone(), sink_stats(bin)))
+            .collect()
     }
+}
+
+/// Il sink può stare dentro altri bin (glimagesink, NDI): le statistiche sono nel primo
+/// elemento che le espone.
+fn sink_stats(bin: &gst::Bin) -> SinkStats {
+    let sink = bin
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .find(|e| e.find_property("stats").is_some());
+    let Some(s) = sink.map(|s| s.property::<gst::Structure>("stats")) else {
+        return SinkStats::default();
+    };
+    SinkStats {
+        rendered: s.get("rendered").unwrap_or(0),
+        dropped: s.get("dropped").unwrap_or(0),
+    }
+}
+
+/// Messaggio `level`: valori per canale, in dB.
+fn parse_levels(s: &gst::StructureRef) -> Option<AudioLevels> {
+    if s.name() != "level" {
+        return None;
+    }
+    let values = |field: &str| -> Option<Vec<f64>> {
+        let array = s.get::<gst::glib::ValueArray>(field).ok()?;
+        Some(array.iter().filter_map(|v| v.get::<f64>().ok()).collect())
+    };
+    Some(AudioLevels {
+        rms: values("rms")?,
+        peak: values("peak")?,
+    })
 }
 
 impl Drop for Output {
@@ -251,11 +332,7 @@ impl Drop for Output {
 /// `base_time_player + running_time_player`, e per l'uscita il running time diventa
 /// `quell'istante - base_time_uscita`. Il segmento del player (che cambia con i seek)
 /// resta qui e verso l'uscita va un segmento semplice da zero.
-fn retime_program(
-    pipeline: &gst::Pipeline,
-    intersrc: &gst::Element,
-    source: Arc<Mutex<Option<gst::glib::WeakRef<gst::Pipeline>>>>,
-) -> Result<()> {
+fn retime_program(pipeline: &gst::Pipeline, intersrc: &gst::Element, source: Source) -> Result<()> {
     let output = pipeline.downgrade();
     let segment = Mutex::new(gst::FormattedSegment::<gst::ClockTime>::new());
     intersrc
@@ -295,17 +372,4 @@ fn retime_program(
             },
         );
     Ok(())
-}
-
-fn sink_description(sink: &OutputSink) -> &'static str {
-    match sink {
-        OutputSink::Probe(_) => "fakesink name=sink sync=true qos=true signal-handoffs=true",
-        OutputSink::Window if cfg!(target_os = "macos") => {
-            "glimagesink name=sink sync=true force-aspect-ratio=true"
-        }
-        OutputSink::Window if cfg!(windows) => {
-            "d3d11videosink name=sink sync=true force-aspect-ratio=true"
-        }
-        OutputSink::Window => "autovideosink name=sink sync=true",
-    }
 }

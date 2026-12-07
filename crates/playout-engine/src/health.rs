@@ -12,9 +12,11 @@ pub struct HealthReport {
     pub version: String,
     /// Elementi opzionali trovati (`true`) o mancanti (`false`).
     pub elements: Vec<(&'static str, bool)>,
+    /// Runtime NDI caricabile: `None` se manca proprio il plugin.
+    pub ndi_runtime: Option<bool>,
 }
 
-/// Elementi del motore (i primi servono già alla Fase 1) e delle prossime fasi.
+/// Elementi del motore e delle uscite.
 const ELEMENTI_OPZIONALI: &[&str] = &[
     "uridecodebin3",
     "videoconvertscale",
@@ -25,11 +27,14 @@ const ELEMENTI_OPZIONALI: &[&str] = &[
     "glimagesink",
     "d3d11videosink",
     "audiomixer",
+    "audiotestsrc",
+    "level",
     "osxaudiosink",
     "wasapi2sink",
     "vtdec",
     "d3d11h264dec",
     "ndisink",
+    "ndisinkcombiner",
 ];
 
 /// Fa girare `videotestsrc` per `frames` frame fino a EOS e verifica che arrivino tutti.
@@ -85,7 +90,17 @@ pub fn health_check(frames: u64) -> anyhow::Result<HealthReport> {
     Ok(HealthReport {
         version: gstreamer_version(),
         elements,
+        ndi_runtime: ndi_runtime(),
     })
+}
+
+/// `ndisink` carica il runtime NDI quando passa a READY.
+pub fn ndi_runtime() -> Option<bool> {
+    init().ok()?;
+    let sink = gst::ElementFactory::make("ndisink").build().ok()?;
+    let ok = sink.set_state(gst::State::Ready).is_ok();
+    let _ = sink.set_state(gst::State::Null);
+    Some(ok)
 }
 
 #[cfg(test)]

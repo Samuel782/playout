@@ -15,7 +15,8 @@ use gstreamer as gst;
 use playout_core::config::OutputFormat;
 
 use crate::lock;
-use crate::output::{Output, OutputSink, ProgramStats, SinkStats};
+use crate::output::{Output, ProgramStats, SinkStats};
+use crate::outputs::{AudioLevels, OutputTarget};
 use crate::player::{Player, PlayerMsg};
 
 /// Cosa succede quando la clip finisce.
@@ -26,6 +27,32 @@ pub enum EndAction {
     Hold,
     /// Si va in nero.
     Black,
+}
+
+/// Impostazioni di una clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipOptions {
+    pub end_action: EndAction,
+    /// Volume della clip (1.0 = invariato).
+    pub volume: f64,
+}
+
+impl Default for ClipOptions {
+    fn default() -> Self {
+        Self {
+            end_action: EndAction::Hold,
+            volume: 1.0,
+        }
+    }
+}
+
+impl From<EndAction> for ClipOptions {
+    fn from(end_action: EndAction) -> Self {
+        Self {
+            end_action,
+            ..Self::default()
+        }
+    }
 }
 
 /// Eventi del canale, per la UI o la CLI.
@@ -42,6 +69,8 @@ pub enum Event {
     Ended { path: PathBuf, action: EndAction },
     /// Errore di una clip (in onda o pronta). Se era in onda, l'uscita va in nero.
     Error { path: PathBuf, message: String },
+    /// Livelli audio del program, ogni [`crate::LEVEL_INTERVAL`].
+    Levels(AudioLevels),
 }
 
 /// Fotografia dello stato del canale.
@@ -89,11 +118,17 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// Crea il canale. L'uscita parte con [`Channel::start`].
-    pub fn new(format: OutputFormat, sink: OutputSink) -> Result<(Self, Receiver<Event>)> {
+    /// Crea il canale con le sue uscite. L'uscita parte con [`Channel::start`].
+    pub fn new(
+        format: OutputFormat,
+        outputs: Vec<Box<dyn OutputTarget>>,
+    ) -> Result<(Self, Receiver<Event>)> {
         crate::init()?;
-        let output = Output::new(format, &sink)?;
         let (events, rx) = channel();
+        let levels = events.clone();
+        let output = Output::new(format, outputs, move |l| {
+            let _ = levels.send(Event::Levels(l));
+        })?;
         let mut state = State {
             current: None,
             cued: None,
@@ -131,9 +166,10 @@ impl Channel {
     }
 
     /// Prepara una clip (video o immagine) per il take. Sostituisce quella già pronta.
-    pub fn cue(&self, path: &Path, end_action: EndAction) -> Result<()> {
+    pub fn cue(&self, path: &Path, options: impl Into<ClipOptions>) -> Result<()> {
+        let ClipOptions { end_action, volume } = options.into();
         let weak = Arc::downgrade(&self.inner);
-        let player = Player::open(path, self.inner.format, move |id, msg| {
+        let player = Player::open(path, self.inner.format, volume, move |id, msg| {
             if let Some(inner) = weak.upgrade() {
                 on_player_msg(&inner, id, msg);
             }
@@ -225,6 +261,23 @@ impl Channel {
         drop(old);
     }
 
+    /// Volume della clip in onda (1.0 = invariato).
+    pub fn set_volume(&self, volume: f64) -> Result<()> {
+        self.inner
+            .lock()
+            .current
+            .as_ref()
+            .context("nessuna clip in onda")?
+            .player
+            .set_volume(volume);
+        Ok(())
+    }
+
+    /// Volume generale del program, per tutte le uscite (1.0 = invariato).
+    pub fn set_master_volume(&self, volume: f64) {
+        self.inner.output.set_master_volume(volume);
+    }
+
     /// C'è una clip pronta per il take?
     pub fn has_cued(&self) -> bool {
         self.inner.lock().cued.is_some()
@@ -249,8 +302,8 @@ impl Channel {
         status
     }
 
-    /// Frame mostrati e scartati dal sink da quando l'uscita è partita.
-    pub fn sink_stats(&self) -> SinkStats {
+    /// Buffer mostrati e scartati dal sink di ogni uscita, da quando è partita.
+    pub fn sink_stats(&self) -> Vec<(String, SinkStats)> {
         self.inner.output.stats()
     }
 
