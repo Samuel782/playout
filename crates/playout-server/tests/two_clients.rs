@@ -11,7 +11,7 @@ use gstreamer::prelude::*;
 use playout_core::Project;
 use playout_core::config::OutputFormat;
 use playout_engine::{Channel, VideoProbe};
-use playout_server::Server;
+use playout_server::{Preview, Server};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -48,8 +48,8 @@ fn render(description: &str, out: &Path) {
 
 /// Progetto con Sala/Mattina/Apertura/Mario e un contributo di un secondo.
 /// Restituisce la cartella, l'id del contributo e il file sorgente.
-fn project() -> (PathBuf, String, PathBuf) {
-    let root = std::env::temp_dir().join(format!("playout-server-{}", std::process::id()));
+fn project(name: &str) -> (PathBuf, String, PathBuf) {
+    let root = std::env::temp_dir().join(format!("playout-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let clip = root.join("clip.avi");
@@ -121,11 +121,11 @@ async fn http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8
 
 #[tokio::test(flavor = "multi_thread")]
 async fn due_client_vedono_lo_stesso_stato() {
-    let (dir, item, clip) = project();
+    let (dir, item, clip) = project("server");
     let (channel, events) =
         Channel::new(FORMAT, vec![Box::new(VideoProbe(Arc::new(|_| {})))]).expect("canale");
     channel.start().unwrap();
-    let server = Server::new(&dir, Project::load(&dir).unwrap(), channel, events);
+    let server = Server::new(&dir, Project::load(&dir).unwrap(), channel, events, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(server.run(listener, std::future::pending()));
@@ -253,4 +253,163 @@ async fn due_client_vedono_lo_stesso_stato() {
     assert!(jpeg.starts_with(&[0xff, 0xd8]));
     let (code, _) = http(&addr, "GET", "/thumbs/..%2Fproject.json", b"").await;
     assert_eq!(code, 404);
+}
+
+/// Avvia il server sul progetto, con l'anteprima del program. Restituisce l'indirizzo.
+async fn start(dir: &Path) -> String {
+    let preview = Preview::new();
+    let outputs = vec![
+        Box::new(VideoProbe(Arc::new(|_| {}))) as _,
+        preview.output(),
+    ];
+    let (channel, events) = Channel::new(FORMAT, outputs).expect("canale");
+    channel.start().unwrap();
+    let project = Project::load(dir).unwrap();
+    let server = Server::new(dir, project, channel, events, Some(preview));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(server.run(listener, std::future::pending()));
+    addr
+}
+
+/// Manda un comando e aspetta la sua risposta.
+async fn call(ws: &mut Ws, id: u64, mut cmd: Value) -> Value {
+    cmd["id"] = id.into();
+    send(ws, cmd).await;
+    until(ws, "risposta", |v| is(v, "reply") && v["id"] == id).await
+}
+
+async fn ok(ws: &mut Ws, id: u64, cmd: Value) -> Value {
+    let r = call(ws, id, cmd).await;
+    assert_eq!(r["ok"], true, "{r}");
+    r
+}
+
+async fn refused(ws: &mut Ws, id: u64, cmd: Value) -> String {
+    let r = call(ws, id, cmd).await;
+    assert_eq!(r["ok"], false, "{r}");
+    r["error"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rundown_next_e_modifiche() {
+    let (dir, first, _) = project("rundown");
+    let p = Project::load(&dir).unwrap();
+    let mario = p.speakers().next().unwrap().id.clone();
+    let media = p.media[0].id.clone();
+    drop(p);
+    let addr = start(&dir).await;
+    let mut ws = connect(&addr).await;
+
+    // Secondo contributo: pezzo di 400 ms in nero alla fine.
+    let second = ok(
+        &mut ws,
+        1,
+        json!({"cmd": "add_item", "speaker": mario, "media": media}),
+    )
+    .await["created"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let set = json!({"cmd": "set_item", "item": second, "in_ms": 200, "out_ms": 600,
+        "looping": false, "volume": 0.5, "end_action": "black"});
+    ok(&mut ws, 2, set).await;
+    let bad = json!({"cmd": "set_item", "item": second, "in_ms": 600, "out_ms": 600,
+        "looping": false, "volume": 1.0, "end_action": "hold"});
+    assert!(refused(&mut ws, 3, bad).await.contains("dopo l'inizio"));
+
+    // NEXT senza niente: il primo. Poi take, NEXT: il secondo, con la sua durata.
+    ok(&mut ws, 4, json!({"cmd": "next"})).await;
+    ok(&mut ws, 5, json!({"cmd": "take"})).await;
+    until(&mut ws, "primo in onda", |v| {
+        is(v, "playback") && v["on_air"] == first.as_str()
+    })
+    .await;
+    ok(&mut ws, 6, json!({"cmd": "next"})).await;
+    let pb = until(&mut ws, "secondo pronto", |v| {
+        is(v, "playback") && v["cued"] == second.as_str()
+    })
+    .await;
+    assert_eq!(pb["on_air"], first.as_str());
+    assert!(
+        refused(&mut ws, 7, json!({"cmd": "next"}))
+            .await
+            .contains("fine del rundown")
+    );
+
+    // In onda e pronto non si tolgono né si spostano; il resto sì.
+    let e = refused(&mut ws, 8, json!({"cmd": "remove", "node": first})).await;
+    assert!(e.contains("in onda"), "{e}");
+    let e = refused(
+        &mut ws,
+        9,
+        json!({"cmd": "move", "node": second, "parent": mario, "index": 0}),
+    )
+    .await;
+    assert!(e.contains("in onda o pronto"), "{e}");
+    let e = refused(&mut ws, 10, json!({"cmd": "remove", "node": media})).await;
+    assert!(e.contains("usato"), "{e}");
+    ok(
+        &mut ws,
+        11,
+        json!({"cmd": "rename", "node": mario, "name": "Mario Verdi"}),
+    )
+    .await;
+    let room =
+        ok(&mut ws, 12, json!({"cmd": "add_room", "name": "Vuota"})).await["created"].clone();
+    ok(
+        &mut ws,
+        13,
+        json!({"cmd": "move", "node": room, "index": 0}),
+    )
+    .await;
+    ok(&mut ws, 14, json!({"cmd": "remove", "node": room})).await;
+    let p = Project::load(&dir).unwrap();
+    assert_eq!(p.rooms.len(), 1);
+    assert_eq!(p.speakers().next().unwrap().name, "Mario Verdi");
+    let item = p.item(&second).unwrap();
+    assert_eq!(
+        (item.in_ms, item.out_ms, item.volume),
+        (Some(200), Some(600), 0.5)
+    );
+
+    // Take del secondo: dura 400 ms e finisce in nero. Con auto_next non c'è un successivo.
+    ok(&mut ws, 15, json!({"cmd": "auto_next", "on": true})).await;
+    ok(&mut ws, 16, json!({"cmd": "take"})).await;
+    let pb = until(&mut ws, "secondo in onda", |v| {
+        is(v, "playback") && v["on_air"] == second.as_str()
+    })
+    .await;
+    assert_eq!(
+        (pb["duration_ms"].as_u64(), pb["auto_next"].as_bool()),
+        (Some(400), Some(true))
+    );
+    until(&mut ws, "fine", |v| {
+        is(v, "ended") && v["item"] == second.as_str()
+    })
+    .await;
+    until(&mut ws, "nero", |v| is(v, "playback") && v["black"] == true).await;
+
+    // Anteprima del program: JPEG singolo e flusso MJPEG.
+    let (code, jpeg) = http(&addr, "GET", "/program.jpg", b"").await;
+    assert_eq!(code, 200);
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    s.write_all(format!("GET /program.mjpg HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = vec![0; 64 * 1024];
+    let mut got = Vec::new();
+    while got.windows(7).filter(|w| w == b"--frame").count() < 2 {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+            .await
+            .expect("frame MJPEG")
+            .unwrap();
+        got.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&got);
+    assert!(
+        text.contains("multipart/x-mixed-replace; boundary=frame"),
+        "{text:.200}"
+    );
 }

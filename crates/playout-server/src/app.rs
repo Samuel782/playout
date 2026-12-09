@@ -12,6 +12,7 @@ use playout_core::project::{self, Id};
 use playout_engine::{Channel, ClipOptions, Event};
 use tokio::sync::broadcast;
 
+use crate::Preview;
 use crate::protocol::{Command, Msg, Playback};
 
 /// Ogni quanto si aggiorna la posizione della clip in onda.
@@ -30,6 +31,7 @@ pub(crate) struct App {
     /// Un ingest alla volta: due upload con lo stesso nome non prendono lo stesso file.
     ingest: Mutex<()>,
     pub events: broadcast::Sender<Utf8Bytes>,
+    pub preview: Option<Preview>,
 }
 
 struct State {
@@ -45,6 +47,7 @@ impl App {
         project: Project,
         channel: Channel,
         events: Receiver<Event>,
+        preview: Option<Preview>,
     ) -> Arc<Self> {
         let app = Arc::new(Self {
             dir,
@@ -57,6 +60,7 @@ impl App {
             playback: Mutex::new(()),
             ingest: Mutex::new(()),
             events: broadcast::channel(QUEUE).0,
+            preview,
         });
         // I thread tengono un riferimento debole: quando il server si chiude, il canale
         // si chiude con lui.
@@ -145,7 +149,102 @@ impl App {
                     Ok(p.add_item(&speaker, media)?.id.clone())
                 })
                 .map(Some),
+            Command::Next => self.play(|| self.cue_next()),
+            Command::AutoNext { on } => self.play(|| {
+                self.state().playback.auto_next = on;
+                Ok(())
+            }),
+            Command::Rename { node, name } => self.mutate(|p| p.rename(&node, &name)).map(none),
+            Command::SetPanel {
+                panel: id,
+                start,
+                moderator,
+            } => self
+                .mutate(|p| {
+                    let panel = p.panels_mut().find(|x| x.id == id);
+                    let panel = panel.with_context(|| format!("panel «{id}» non c'è"))?;
+                    panel.start = start;
+                    panel.moderator = moderator.filter(|m| !m.trim().is_empty());
+                    Ok(())
+                })
+                .map(none),
+            Command::SetSpeaker {
+                speaker: id,
+                role,
+                organization,
+            } => self
+                .mutate(|p| {
+                    let speaker = p.speakers_mut().find(|x| x.id == id);
+                    let speaker = speaker.with_context(|| format!("relatore «{id}» non c'è"))?;
+                    speaker.role = role.filter(|r| !r.trim().is_empty());
+                    speaker.organization = organization.filter(|o| !o.trim().is_empty());
+                    Ok(())
+                })
+                .map(none),
+            Command::SetItem {
+                item: id,
+                in_ms,
+                out_ms,
+                looping,
+                volume,
+                end_action,
+            } => self
+                .mutate(|p| {
+                    let item = p.item_mut(&id)?;
+                    (item.in_ms, item.out_ms) = (in_ms, out_ms);
+                    (item.looping, item.volume, item.end_action) = (looping, volume, end_action);
+                    item.check()
+                })
+                .map(none),
+            Command::Remove { node: id } => {
+                // Con il lock dei comandi del canale: in onda e pronto non cambiano intanto.
+                let _one = lock(&self.playback);
+                let busy = self.busy_items();
+                let removed = self.mutate(|p| {
+                    let removed = p.remove(&id)?;
+                    if busy.iter().any(|b| p.item(b).is_none()) {
+                        bail!("non si toglie un contributo in onda o pronto");
+                    }
+                    Ok(removed)
+                })?;
+                if let Some(media) = removed {
+                    let _ = std::fs::remove_file(project::media_path(&self.dir, &media));
+                    let _ = std::fs::remove_file(project::thumb_path(&self.dir, &media.id));
+                }
+                Ok(None)
+            }
+            Command::Move {
+                node: id,
+                parent,
+                index,
+            } => {
+                let _one = lock(&self.playback);
+                if self.busy_items().contains(&id) {
+                    bail!("non si sposta un contributo in onda o pronto");
+                }
+                self.mutate(|p| p.move_to(&id, &parent, index)).map(none)
+            }
         }
+    }
+
+    /// Contributi in onda e pronto.
+    fn busy_items(&self) -> Vec<Id> {
+        let pb = &self.state().playback;
+        pb.on_air.iter().chain(&pb.cued).cloned().collect()
+    }
+
+    /// Prepara il contributo dopo quello pronto (o in onda); se non c'è niente, il primo.
+    fn cue_next(&self) -> Result<()> {
+        let next = {
+            let st = self.state();
+            let pb = &st.playback;
+            match pb.cued.as_ref().or(pb.on_air.as_ref()) {
+                Some(current) => st.project.next_item(current),
+                None => st.project.items().next(),
+            }
+            .map(|i| i.id.clone())
+        };
+        self.cue(&next.context("fine del rundown")?)
     }
 
     /// Comando del canale: uno alla volta, poi tutti ricevono lo stato nuovo.
@@ -169,6 +268,9 @@ impl App {
             let options = ClipOptions {
                 end_action: it.end_action,
                 volume: it.volume,
+                start: Duration::from_millis(it.in_ms.unwrap_or(0)),
+                end: it.out_ms.map(Duration::from_millis),
+                looping: it.looping,
             };
             (project::media_path(&self.dir, media), options)
         };
@@ -192,6 +294,7 @@ impl App {
             duration_ms: status.duration.map(ms),
             paused: status.paused,
             black: status.black,
+            auto_next: old.auto_next,
         };
         if new != *old {
             st.playback = new;
@@ -263,6 +366,17 @@ fn forward(app: &Weak<App>, events: Receiver<Event>) {
                     item: item.as_deref(),
                 });
                 let _one = lock(&app.playback);
+                let auto = {
+                    let pb = &app.state().playback;
+                    pb.auto_next && pb.cued.is_none()
+                };
+                if auto && let Err(e) = app.cue_next() {
+                    let message = format!("{e:#}");
+                    app.publish(&Msg::ClipError {
+                        item: None,
+                        message: &message,
+                    });
+                }
                 app.refresh_playback();
             }
             Event::Error { message, .. } => {
@@ -300,6 +414,10 @@ fn tick(app: &Weak<App>) {
         };
         app.refresh_playback();
     }
+}
+
+fn none(_: ()) -> Option<Id> {
+    None
 }
 
 /// Lock anche dopo un panic di un altro thread: lo stato resta usabile.

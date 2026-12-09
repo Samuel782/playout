@@ -18,7 +18,7 @@ use playout_core::config::OutputFormat;
 use crate::lock;
 use crate::output::{Output, ProgramStats, SinkStats};
 use crate::outputs::{AudioLevels, OutputTarget};
-use crate::player::{Player, PlayerMsg};
+use crate::player::{Player, PlayerMsg, Segment};
 
 /// Impostazioni di una clip.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +26,12 @@ pub struct ClipOptions {
     pub end_action: EndAction,
     /// Volume della clip (1.0 = invariato).
     pub volume: f64,
+    /// Punto d'inizio dall'inizio del file.
+    pub start: Duration,
+    /// Punto di fine; `None` = fine del file.
+    pub end: Option<Duration>,
+    /// Ripete il pezzo fra `start` e `end` finché non arriva un altro comando.
+    pub looping: bool,
 }
 
 impl Default for ClipOptions {
@@ -33,6 +39,9 @@ impl Default for ClipOptions {
         Self {
             end_action: EndAction::Hold,
             volume: 1.0,
+            start: Duration::ZERO,
+            end: None,
+            looping: false,
         }
     }
 }
@@ -157,14 +166,27 @@ impl Channel {
     }
 
     /// Prepara una clip (video o immagine) per il take. Sostituisce quella già pronta.
+    /// Posizione e durata in [`Status`] sono relative a inizio e fine della clip.
     pub fn cue(&self, path: &Path, options: impl Into<ClipOptions>) -> Result<()> {
-        let ClipOptions { end_action, volume } = options.into();
+        let o = options.into();
+        let segment = Segment {
+            start: o.start,
+            end: o.end,
+            looping: o.looping,
+        };
+        let end_action = o.end_action;
         let weak = Arc::downgrade(&self.inner);
-        let player = Player::open(path, self.inner.format, volume, move |id, msg| {
-            if let Some(inner) = weak.upgrade() {
-                on_player_msg(&inner, id, msg);
-            }
-        })?;
+        let player = Player::open(
+            path,
+            self.inner.format,
+            o.volume,
+            segment,
+            move |id, msg| {
+                if let Some(inner) = weak.upgrade() {
+                    on_player_msg(&inner, id, msg);
+                }
+            },
+        )?;
         let event = Event::Cued {
             path: player.path.clone(),
             duration: player.timing().duration(),

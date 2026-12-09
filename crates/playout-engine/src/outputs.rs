@@ -173,6 +173,38 @@ impl OutputTarget for VideoProbe {
     }
 }
 
+/// Anteprima del program per la UI: JPEG piccoli a pochi frame al secondo. Non rallenta
+/// le altre uscite: se la codifica resta indietro, i frame si scartano.
+pub struct JpegPreview {
+    pub width: u32,
+    pub fps: u32,
+    /// Riceve ogni JPEG.
+    pub on_frame: FrameProbe,
+}
+
+impl OutputTarget for JpegPreview {
+    fn label(&self) -> String {
+        "anteprima".into()
+    }
+
+    fn build(&self, format: OutputFormat) -> Result<gst::Bin> {
+        let height = (self.width * format.height / format.width.max(1)).max(2) & !1;
+        // Prima si tolgono i frame in più, poi si scala: in 4K conta.
+        let bin = branch(&format!(
+            "queue name=video_in leaky=downstream max-size-buffers=1 \
+             ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate={fps}/1 \
+             ! videoscale ! video/x-raw,width={w},height={height},pixel-aspect-ratio=1/1 \
+             ! videoconvert ! jpegenc quality=70 \
+             ! fakesink name=sink sync=false signal-handoffs=true",
+            fps = self.fps.max(1),
+            w = self.width,
+        ))?;
+        let f = self.on_frame.clone();
+        on_handoff(&bin, move |data| f(data))?;
+        Ok(bin)
+    }
+}
+
 /// Nessuna scheda: ogni blocco audio passa alla funzione. Per i test.
 pub struct AudioProbe(pub SampleProbe);
 

@@ -30,7 +30,8 @@ pub const VERSION: u32 = 1;
 /// Id corto e casuale, es. `k3f9q2`.
 pub type Id = String;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Project {
     pub version: u32,
     /// Nome dell'evento.
@@ -44,7 +45,8 @@ pub struct Project {
 }
 
 /// Sala: una macchina di playout con le sue uscite.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Room {
     pub id: Id,
     pub name: String,
@@ -53,7 +55,8 @@ pub struct Room {
 }
 
 /// Sessione, es. "Mattina".
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Session {
     pub id: Id,
     pub name: String,
@@ -62,7 +65,8 @@ pub struct Session {
 }
 
 /// Panel o intervento.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Panel {
     pub id: Id,
     pub name: String,
@@ -76,7 +80,8 @@ pub struct Panel {
 }
 
 /// Relatore: i dati servono anche alle grafiche.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Speaker {
     pub id: Id,
     pub name: String,
@@ -89,15 +94,18 @@ pub struct Speaker {
 }
 
 /// Contributo: un media con le sue impostazioni di messa in onda.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Item {
     pub id: Id,
     /// Id del media nella libreria.
     pub media: Id,
     /// Punto di inizio e di fine, in ms dall'inizio del file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<u32>")]
     pub in_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<u32>")]
     pub out_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looping: bool,
@@ -108,8 +116,9 @@ pub struct Item {
 }
 
 /// Cosa succede quando la clip finisce.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
+#[ts(export)]
 pub enum EndAction {
     /// Resta l'ultimo frame.
     #[default]
@@ -119,7 +128,8 @@ pub enum EndAction {
 }
 
 /// File nella libreria del progetto.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct Media {
     pub id: Id,
     /// Nome del file dentro `media/`.
@@ -127,6 +137,7 @@ pub struct Media {
     /// Percorso da cui è stato importato.
     pub source: String,
     /// Dimensione in byte.
+    #[ts(type = "number")]
     pub size: u64,
     /// Cosa c'è dentro; `None` se il file non si legge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,8 +151,9 @@ fn one() -> f64 {
 }
 
 /// Orario del giorno, `HH:MM` nel JSON.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ts_rs::TS)]
 #[serde(try_from = "String", into = "String")]
+#[ts(export, type = "string")]
 pub struct TimeOfDay {
     pub hour: u8,
     pub minute: u8,
@@ -321,15 +333,15 @@ impl Project {
         find(self.speakers_mut(), key, "relatore:", |s| (&s.id, &s.name))
     }
 
-    fn sessions_mut(&mut self) -> impl Iterator<Item = &mut Session> {
+    pub fn sessions_mut(&mut self) -> impl Iterator<Item = &mut Session> {
         self.rooms.iter_mut().flat_map(|r| &mut r.sessions)
     }
 
-    fn panels_mut(&mut self) -> impl Iterator<Item = &mut Panel> {
+    pub fn panels_mut(&mut self) -> impl Iterator<Item = &mut Panel> {
         self.sessions_mut().flat_map(|s| &mut s.panels)
     }
 
-    fn speakers_mut(&mut self) -> impl Iterator<Item = &mut Speaker> {
+    pub fn speakers_mut(&mut self) -> impl Iterator<Item = &mut Speaker> {
         self.panels_mut().flat_map(|p| &mut p.speakers)
     }
 
@@ -406,6 +418,168 @@ impl Project {
         });
         Ok(items.last_mut().expect("appena aggiunto"))
     }
+}
+
+/// Modifiche alla struttura: rinomina, togli, sposta. Qui gli elementi si indicano solo per
+/// id (le usa il server, dove il nome non basta).
+impl Project {
+    /// Rinomina una sala, sessione, panel o relatore.
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("il nome non può essere vuoto");
+        }
+        let slot = if let Some(r) = self.rooms.iter_mut().find(|r| r.id == id) {
+            &mut r.name
+        } else if let Some(s) = self.sessions_mut().find(|s| s.id == id) {
+            &mut s.name
+        } else if let Some(p) = self.panels_mut().find(|p| p.id == id) {
+            &mut p.name
+        } else if let Some(s) = self.speakers_mut().find(|s| s.id == id) {
+            &mut s.name
+        } else {
+            bail!("«{id}» non c'è");
+        };
+        *slot = name.into();
+        Ok(())
+    }
+
+    pub fn item_mut(&mut self, id: &str) -> Result<&mut Item> {
+        self.speakers_mut()
+            .flat_map(|s| &mut s.items)
+            .find(|i| i.id == id)
+            .with_context(|| format!("contributo «{id}» non c'è"))
+    }
+
+    /// Toglie un elemento con tutto quello che contiene. Un media si toglie solo se nessun
+    /// contributo lo usa, e torna indietro: i file li cancella il chiamante.
+    pub fn remove(&mut self, id: &str) -> Result<Option<Media>> {
+        let found = take(std::iter::once(&mut self.rooms), id).is_some()
+            || take(self.rooms.iter_mut().map(|r| &mut r.sessions), id).is_some()
+            || take(self.sessions_mut().map(|s| &mut s.panels), id).is_some()
+            || take(self.panels_mut().map(|p| &mut p.speakers), id).is_some()
+            || take(self.speakers_mut().map(|s| &mut s.items), id).is_some();
+        if found {
+            return Ok(None);
+        }
+        if self.media(id).is_some() {
+            if self.is_used(id) {
+                bail!("il media «{id}» è usato da un contributo");
+            }
+            return Ok(take(std::iter::once(&mut self.media), id));
+        }
+        bail!("«{id}» non c'è")
+    }
+
+    /// Sposta un elemento in `parent` (sala per una sessione, sessione per un panel, panel
+    /// per un relatore, relatore per un contributo) alla posizione `index`. Le sale si
+    /// spostano solo fra loro: `parent` è ignorato.
+    pub fn move_to(&mut self, id: &str, parent: &str, index: usize) -> Result<()> {
+        if let Some(i) = self.rooms.iter().position(|r| r.id == id) {
+            let room = self.rooms.remove(i);
+            insert(&mut self.rooms, index, room);
+        } else if self.sessions().any(|s| s.id == id) {
+            self.room_mut(parent)?;
+            let it = take(self.rooms.iter_mut().map(|r| &mut r.sessions), id);
+            insert(
+                &mut self.room_mut(parent)?.sessions,
+                index,
+                it.expect("c'è"),
+            );
+        } else if self.panels().any(|p| p.id == id) {
+            self.session_mut(parent)?;
+            let it = take(self.sessions_mut().map(|s| &mut s.panels), id);
+            insert(
+                &mut self.session_mut(parent)?.panels,
+                index,
+                it.expect("c'è"),
+            );
+        } else if self.speakers().any(|s| s.id == id) {
+            self.panel_mut(parent)?;
+            let it = take(self.panels_mut().map(|p| &mut p.speakers), id);
+            insert(
+                &mut self.panel_mut(parent)?.speakers,
+                index,
+                it.expect("c'è"),
+            );
+        } else if self.items().any(|i| i.id == id) {
+            self.speaker_mut(parent)?;
+            let it = take(self.speakers_mut().map(|s| &mut s.items), id);
+            insert(
+                &mut self.speaker_mut(parent)?.items,
+                index,
+                it.expect("c'è"),
+            );
+        } else {
+            bail!("«{id}» non c'è");
+        }
+        Ok(())
+    }
+
+    /// Contributo dopo `id` nell'ordine del rundown, dentro la stessa sala.
+    pub fn next_item(&self, id: &str) -> Option<&Item> {
+        let room = self.rooms.iter().find(|r| {
+            r.sessions
+                .iter()
+                .flat_map(|s| &s.panels)
+                .flat_map(|p| &p.speakers)
+                .flat_map(|s| &s.items)
+                .any(|i| i.id == id)
+        })?;
+        let mut items = room
+            .sessions
+            .iter()
+            .flat_map(|s| &s.panels)
+            .flat_map(|p| &p.speakers)
+            .flat_map(|s| &s.items);
+        items.find(|i| i.id == id)?;
+        items.next()
+    }
+}
+
+impl Item {
+    /// Controlla volume e punti di inizio e fine.
+    pub fn check(&self) -> Result<()> {
+        if !(0.0..=4.0).contains(&self.volume) {
+            bail!("volume fra 0 e 4");
+        }
+        if let (Some(a), Some(b)) = (self.in_ms, self.out_ms)
+            && b <= a
+        {
+            bail!("la fine deve venire dopo l'inizio");
+        }
+        Ok(())
+    }
+}
+
+/// Elementi con un id.
+trait HasId {
+    fn id(&self) -> &str;
+}
+
+macro_rules! has_id {
+    ($($t:ty),*) => {$(
+        impl HasId for $t {
+            fn id(&self) -> &str {
+                &self.id
+            }
+        }
+    )*};
+}
+has_id!(Room, Session, Panel, Speaker, Item, Media);
+
+/// Toglie l'elemento `id` dalla prima lista che lo contiene.
+fn take<'a, T: HasId + 'a>(lists: impl Iterator<Item = &'a mut Vec<T>>, id: &str) -> Option<T> {
+    for list in lists {
+        if let Some(i) = list.iter().position(|t| t.id() == id) {
+            return Some(list.remove(i));
+        }
+    }
+    None
+}
+
+fn insert<T>(list: &mut Vec<T>, index: usize, item: T) {
+    list.insert(index.min(list.len()), item);
 }
 
 /// Trova per id, o per nome (maiuscole indifferenti) se il nome è unico.
@@ -553,5 +727,81 @@ mod tests {
             assert!(bad.parse::<TimeOfDay>().is_err(), "{bad}");
         }
         assert!(serde_json::from_str::<TimeOfDay>(r#""9.30""#).is_err());
+    }
+
+    #[test]
+    fn rinomina_togli_sposta() {
+        let mut p = sample();
+        let a = p.rooms[0].id.clone();
+        let b = p.rooms[1].id.clone();
+        let mattina_a = p.rooms[0].sessions[0].id.clone();
+        let panel = p.panels().next().unwrap().id.clone();
+        let mario = p.speakers().next().unwrap().id.clone();
+        let item = p.items().next().unwrap().id.clone();
+
+        p.rename(&mario, " Mario Bianchi ").unwrap();
+        assert_eq!(p.speakers().next().unwrap().name, "Mario Bianchi");
+        assert!(p.rename(&mario, "  ").is_err());
+        assert!(p.rename("nessuno", "x").is_err());
+
+        // Secondo relatore con due contributi: l'ordine del rundown segue l'albero.
+        let anna = p.add_speaker(&panel, "Anna", None, None).unwrap();
+        let x = p.add_item(&anna, "m2".into()).unwrap().id.clone();
+        let y = p.add_item(&anna, "m3".into()).unwrap().id.clone();
+        assert_eq!(p.next_item(&item).unwrap().id, x);
+        assert_eq!(p.next_item(&x).unwrap().id, y);
+        assert!(p.next_item(&y).is_none());
+
+        // Sposta y prima di tutto, sotto Mario.
+        p.move_to(&y, &mario, 0).unwrap();
+        assert_eq!(p.next_item(&y).unwrap().id, item);
+        // Il panel va nella sessione della sala B; le sale si scambiano.
+        let mattina_b = p.rooms[1].sessions[0].id.clone();
+        p.move_to(&panel, &mattina_b, 9).unwrap();
+        assert!(p.rooms[0].sessions[0].panels.is_empty());
+        assert_eq!(p.rooms[1].sessions[0].panels[0].id, panel);
+        p.move_to(&b, "", 0).unwrap();
+        assert_eq!(
+            (p.rooms[0].id.as_str(), p.rooms[1].id.as_str()),
+            (b.as_str(), a.as_str())
+        );
+        assert!(p.move_to(&panel, "nessuna", 0).is_err());
+        assert_eq!(
+            p.panels().count(),
+            1,
+            "una destinazione sbagliata non perde niente"
+        );
+
+        // Togli: il media usato resta, la sessione se ne va con tutto il contenuto.
+        p.media.push(Media {
+            id: "m2".into(),
+            file: "a.mp4".into(),
+            source: String::new(),
+            size: 1,
+            info: None,
+            preflight: Preflight::default(),
+        });
+        assert!(p.remove("m2").is_err(), "usato da x");
+        assert_eq!(p.remove(&x).unwrap(), None);
+        assert_eq!(p.remove("m2").unwrap().unwrap().file, "a.mp4");
+        p.remove(&mattina_b).unwrap();
+        assert_eq!(p.items().count(), 0);
+        assert!(p.remove(&mattina_b).is_err());
+        assert_eq!(p.rooms[1].sessions[0].id, mattina_a);
+    }
+
+    #[test]
+    fn controllo_del_contributo() {
+        let mut p = sample();
+        let it = p.items().next().unwrap().id.clone();
+        let item = p.item_mut(&it).unwrap();
+        assert!(item.check().is_ok());
+        item.in_ms = Some(500);
+        item.out_ms = Some(500);
+        assert!(item.check().is_err());
+        item.out_ms = Some(900);
+        item.volume = 5.0;
+        assert!(item.check().is_err());
+        assert!(p.item_mut("nessuno").is_err());
     }
 }

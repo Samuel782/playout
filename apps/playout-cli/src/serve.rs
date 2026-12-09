@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use playout_core::{Config, Project};
-use playout_server::Server;
+use playout_server::{Preview, Server};
 use tokio::sync::Notify;
 
 use crate::run::{self, OutputArgs, WindowArgs};
@@ -43,13 +43,26 @@ pub fn serve(args: ServeArgs, config: &Config) -> Result<()> {
         std::net::TcpListener::bind(addr).with_context(|| format!("porta {addr} occupata?"))?;
     listener.set_nonblocking(true)?;
 
-    let (program, events) = run::open(&args.window, &args.outputs, format, config)?;
+    let preview = Preview::new();
+    let (program, events) = run::open(
+        &args.window,
+        &args.outputs,
+        format,
+        config,
+        vec![preview.output()],
+    )?;
     println!(
         "Progetto «{}»: uscita {format} → {}",
         project.name, program.labels
     );
     println!("Controllo: http://{addr}/  (Ctrl-C per uscire)");
-    let server = Server::new(&args.project, project, program.channel.clone(), events);
+    let server = Server::new(
+        &args.project,
+        project,
+        program.channel.clone(),
+        events,
+        Some(preview),
+    );
 
     // Il server gira su un altro thread: su macOS la finestra deve restare sul main thread.
     let stop = Arc::new(Notify::new());

@@ -4,6 +4,7 @@
 //! - `GET /ws`: WebSocket per comandi ed eventi (vedi [`protocol`]).
 //! - `POST /media?name=…`: upload di un media nella libreria.
 //! - `GET /thumbs/<id>.jpg`: miniatura di un media.
+//! - `GET /program.mjpg`, `GET /program.jpg`: anteprima del program (vedi [`Preview`]).
 //! - `GET /`: pagina di debug per provare il server dal browser.
 //!
 //! Il server non apre finestre: riceve un [`Channel`] già pronto, così la CLI o l'app
@@ -11,6 +12,7 @@
 
 mod app;
 mod http;
+mod preview;
 pub mod protocol;
 mod ws;
 
@@ -27,6 +29,7 @@ use playout_core::Project;
 use playout_engine::{Channel, Event};
 
 use crate::app::App;
+pub use crate::preview::Preview;
 
 pub struct Server {
     app: Arc<App>,
@@ -34,14 +37,16 @@ pub struct Server {
 
 impl Server {
     /// `project` è quello letto da `dir`; `channel` è già avviato, `events` sono i suoi.
+    /// `preview`, se c'è, è già fra le uscite del canale.
     pub fn new(
         dir: impl Into<PathBuf>,
         project: Project,
         channel: Channel,
         events: Receiver<Event>,
+        preview: Option<Preview>,
     ) -> Self {
         Self {
-            app: App::new(dir.into(), project, channel, events),
+            app: App::new(dir.into(), project, channel, events, preview),
         }
     }
 
@@ -55,6 +60,8 @@ impl Server {
             .route("/", get(|| async { Html(include_str!("debug.html")) }))
             .route("/ws", get(ws::upgrade))
             .route("/thumbs/{file}", get(http::thumb))
+            .route("/program.jpg", get(preview::jpeg))
+            .route("/program.mjpg", get(preview::mjpeg))
             .route(
                 "/media",
                 post(http::upload).layer(DefaultBodyLimit::disable()),

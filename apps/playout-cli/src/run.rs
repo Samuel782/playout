@@ -232,13 +232,14 @@ pub struct Program {
     pub labels: String,
 }
 
-/// Apre la finestra (se chiesta) e le uscite, e avvia il canale in nero. Restituisce anche
-/// gli eventi del canale.
+/// Apre la finestra (se chiesta) e le uscite, più `extra`, e avvia il canale in nero.
+/// Restituisce anche gli eventi del canale.
 pub fn open(
     window: &WindowArgs,
     outputs: &OutputArgs,
     format: OutputFormat,
     config: &Config,
+    extra: Vec<Box<dyn OutputTarget>>,
 ) -> Result<(Program, Receiver<Event>)> {
     // L'evento utente `()` chiede l'uscita dal loop.
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
@@ -252,6 +253,7 @@ pub fn open(
         targets.push(Box::new(VideoWindow));
     }
     targets.extend(outputs.targets(config, true));
+    targets.extend(extra);
     if targets.is_empty() {
         bail!("nessuna uscita: togli --no-window o aggiungi --ndi / --audio-device");
     }
@@ -305,7 +307,7 @@ impl Program {
 
 pub fn run(args: RunArgs, config: &Config) -> Result<()> {
     let format = args.format.unwrap_or(config.output);
-    let (program, events) = open(&args.window, &args.outputs, format, config)?;
+    let (program, events) = open(&args.window, &args.outputs, format, config, Vec::new())?;
     println!(
         "Uscita {format} → {}. Scrivi `help` per i comandi.",
         program.labels

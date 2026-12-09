@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use playout_core::config::OutputFormat;
-use playout_engine::{AudioProbe, Channel, EndAction, Event, OutputTarget, VideoProbe};
+use playout_engine::{
+    AudioProbe, Channel, ClipOptions, EndAction, Event, OutputTarget, VideoProbe,
+};
 
 const W: u32 = 320;
 const H: u32 = 180;
@@ -61,6 +63,13 @@ fn probes(px: &Arc<Pixels>) -> Vec<Box<dyn OutputTarget>> {
             audio.rms.store(rms(samples).to_bits(), Ordering::Relaxed);
         }))),
     ]
+}
+
+/// Un test alla volta: misurano tempi reali, e sui runner di CI (pochi core) più pipeline
+/// insieme ritardano il primo frame di oltre 100 ms.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn channel() -> (Channel, Receiver<Event>, Arc<Pixels>) {
@@ -148,6 +157,7 @@ fn settle() {
 
 #[test]
 fn cue_take_hold_nero() {
+    let _one = serial();
     let Media { clip, image } = media();
     let (ch, rx, px) = channel();
 
@@ -206,6 +216,7 @@ fn cue_take_hold_nero() {
 
 #[test]
 fn pausa_seek_e_nero() {
+    let _one = serial();
     let clip = &media().clip;
     let (ch, _rx, px) = channel();
 
@@ -258,6 +269,7 @@ fn pausa_seek_e_nero() {
 
 #[test]
 fn nero_subito_dopo_il_take_vince() {
+    let _one = serial();
     let image = &media().image;
     let (ch, _rx, px) = channel();
     ch.cue(image, EndAction::Hold).unwrap();
@@ -269,6 +281,7 @@ fn nero_subito_dopo_il_take_vince() {
 
 #[test]
 fn file_mancante_e_un_errore() {
+    let _one = serial();
     let (ch, _rx, _) = channel();
     assert!(
         ch.cue(Path::new("/non/esiste.mp4"), EndAction::Hold)
@@ -281,6 +294,7 @@ const SILENZIO: f32 = 0.01;
 
 #[test]
 fn audio_segue_la_clip() {
+    let _one = serial();
     let clip = &media().clip;
     let (ch, rx, px) = channel();
     settle();
@@ -329,6 +343,7 @@ fn audio_segue_la_clip() {
 /// bianco e quando quello audio sente il tono (entrambi i sink vanno a tempo d'orologio).
 #[test]
 fn video_e_audio_in_sync() {
+    let _one = serial();
     let clip = &media().clip;
     let px = Arc::new(Pixels::default());
     let t0 = Instant::now();
@@ -358,4 +373,64 @@ fn video_e_audio_in_sync() {
         diff <= Duration::from_millis(60),
         "video a {v:?}, audio a {a:?}: scarto {diff:?}"
     );
+}
+
+#[test]
+fn inizio_fine_e_loop() {
+    let _one = serial();
+    let clip = &media().clip;
+    let (ch, rx, px) = channel();
+    settle();
+
+    // Solo il pezzo fra 0,4 e 0,7 s: dura 300 ms e la posizione parte da zero.
+    let piece = ClipOptions {
+        start: Duration::from_millis(400),
+        end: Some(Duration::from_millis(700)),
+        ..ClipOptions::default()
+    };
+    ch.cue(clip, piece).unwrap();
+    ch.take().unwrap();
+    let started = Instant::now();
+    let status = ch.status();
+    assert_eq!(status.duration, Some(Duration::from_millis(300)));
+    assert!(
+        status.position.unwrap() < Duration::from_millis(100),
+        "{status:?}"
+    );
+    wait_for(&rx, |e| matches!(e, Event::Ended { .. }));
+    let took = started.elapsed();
+    assert!(
+        (Duration::from_millis(200)..Duration::from_millis(650)).contains(&took),
+        "il pezzo dura 300 ms, non {took:?}"
+    );
+
+    // Loop di 400 ms: dopo un secondo e mezzo nessuna fine, e l'uscita non si ferma.
+    let looping = ClipOptions {
+        end: Some(Duration::from_millis(400)),
+        looping: true,
+        ..ClipOptions::default()
+    };
+    ch.cue(clip, looping).unwrap();
+    ch.take().unwrap();
+    while rx.try_recv().is_ok() {}
+    std::thread::sleep(Duration::from_millis(1500));
+    let ended = rx.try_iter().any(|e| matches!(e, Event::Ended { .. }));
+    assert!(!ended, "un loop non finisce");
+    let frames = ch.program_stats().frames;
+    assert!(frames >= 30, "il loop scorre: {frames} frame in 1,5 s");
+    assert!(ch.status().position.unwrap() <= Duration::from_millis(400));
+    assert!(px.center() > 200);
+
+    // Un seek resta dentro il loop.
+    ch.seek(Duration::from_millis(300)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(ch.status().position.unwrap() <= Duration::from_millis(400));
+    assert!(!rx.try_iter().any(|e| matches!(e, Event::Ended { .. })));
+
+    let bad = ClipOptions {
+        start: Duration::from_millis(500),
+        end: Some(Duration::from_millis(500)),
+        ..ClipOptions::default()
+    };
+    assert!(ch.cue(clip, bad).is_err(), "fine prima dell'inizio");
 }

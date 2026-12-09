@@ -64,5 +64,12 @@ jobs:
       - name: Test (incluso videotestsrc)
         run: cargo test --workspace
 
+      # I test rigenerano i tipi TypeScript della UI (ts-rs): devono essere già nel commit.
+      - name: Tipi TypeScript aggiornati
+        if: runner.os == 'macOS'
+        run: |
+          git add --intent-to-add web/src/lib/types
+          git diff --exit-code -- web/src/lib/types
+
       - name: Doctor
         run: cargo run -p playout-cli -- doctor

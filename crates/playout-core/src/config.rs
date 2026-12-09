@@ -65,8 +65,9 @@ impl Default for AudioConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default, deny_unknown_fields)]
+#[ts(export)]
 pub struct OutputFormat {
     pub width: u32,
     pub height: u32,

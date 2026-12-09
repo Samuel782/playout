@@ -1,27 +1,32 @@
 //! Messaggi JSON del WebSocket.
 //!
 //! Client → server: `{"id": 1, "cmd": "cue", "item": "k3f9q2"}`. L'`id` lo sceglie il
-//! client e torna nella risposta (`reply`).
+//! client e torna nella risposta (`reply`); gli elementi del progetto si indicano con
+//! `node`, `panel`, `speaker` o `item`, mai con `id`.
 //!
 //! Server → client: oggetti con `type`. Alla connessione arriva `snapshot`; poi `project`
 //! (progetto intero a ogni modifica), `playback`, `ended`, `clip_error`, `levels` e le
 //! `reply` ai propri comandi. Se un client resta indietro riceve un nuovo `snapshot`.
 
-use playout_core::Project;
 use playout_core::project::{Id, TimeOfDay};
+use playout_core::{EndAction, Project};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Un comando con il suo id.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, TS)]
+#[ts(export)]
 pub struct Request {
     #[serde(default)]
+    #[ts(type = "number")]
     pub id: u64,
     #[serde(flatten)]
     pub command: Command,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, TS)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[ts(export)]
 pub enum Command {
     /// Prepara un contributo per il take.
     Cue {
@@ -31,6 +36,7 @@ pub enum Command {
     Pause,
     Resume,
     Seek {
+        #[ts(type = "number")]
         ms: u64,
     },
     Black,
@@ -49,13 +55,17 @@ pub enum Command {
     AddPanel {
         session: String,
         name: String,
+        #[ts(optional)]
         start: Option<TimeOfDay>,
+        #[ts(optional)]
         moderator: Option<String>,
     },
     AddSpeaker {
         panel: String,
         name: String,
+        #[ts(optional)]
         role: Option<String>,
+        #[ts(optional)]
         organization: Option<String>,
     },
     /// Aggiunge al relatore un contributo con un media della libreria.
@@ -63,30 +73,84 @@ pub enum Command {
         speaker: String,
         media: Id,
     },
+    /// Prepara il contributo dopo quello pronto o in onda (o il primo).
+    Next,
+    /// A fine clip prepara da solo il contributo successivo (senza mandarlo in onda).
+    AutoNext {
+        on: bool,
+    },
+    /// Rinomina sala, sessione, panel o relatore.
+    Rename {
+        node: Id,
+        name: String,
+    },
+    SetPanel {
+        panel: Id,
+        start: Option<TimeOfDay>,
+        moderator: Option<String>,
+    },
+    SetSpeaker {
+        speaker: Id,
+        role: Option<String>,
+        organization: Option<String>,
+    },
+    /// Opzioni del contributo: valgono dal prossimo cue.
+    SetItem {
+        item: Id,
+        #[ts(as = "Option<u32>")]
+        in_ms: Option<u64>,
+        #[ts(as = "Option<u32>")]
+        out_ms: Option<u64>,
+        looping: bool,
+        volume: f64,
+        end_action: EndAction,
+    },
+    /// Toglie un elemento con il suo contenuto, o un media non usato (anche dal disco).
+    Remove {
+        node: Id,
+    },
+    /// Sposta un elemento in `parent` alla posizione `index` (per le sale `parent` non conta).
+    Move {
+        node: Id,
+        #[serde(default)]
+        #[ts(optional, as = "Option<String>")]
+        parent: Id,
+        #[ts(type = "number")]
+        index: usize,
+    },
 }
 
 /// Stato della riproduzione.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
+#[ts(export)]
 pub struct Playback {
     /// Contributo in onda.
     pub on_air: Option<Id>,
     /// Contributo pronto per il take.
     pub cued: Option<Id>,
+    #[ts(as = "Option<u32>")]
     pub position_ms: Option<u64>,
+    #[ts(as = "Option<u32>")]
     pub duration_ms: Option<u64>,
     pub paused: bool,
     pub black: bool,
+    /// A fine clip si prepara da solo il contributo successivo.
+    pub auto_next: bool,
 }
 
-#[derive(Serialize)]
+/// Messaggio dal server.
+#[derive(Serialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
 pub enum Msg<'a> {
     Snapshot {
+        #[ts(type = "number")]
         rev: u64,
         project: &'a Project,
         playback: &'a Playback,
     },
     Project {
+        #[ts(type = "number")]
         rev: u64,
         project: &'a Project,
     },
@@ -106,12 +170,15 @@ pub enum Msg<'a> {
         peak: Vec<f64>,
     },
     Reply {
+        #[ts(type = "number")]
         id: u64,
         ok: bool,
         /// Id dell'elemento creato.
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         created: Option<Id>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         error: Option<String>,
     },
 }

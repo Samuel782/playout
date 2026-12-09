@@ -25,6 +25,22 @@ const PREROLL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Parte della clip da mandare in onda. I tempi sono dall'inizio del file.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Segment {
+    pub start: Duration,
+    /// Fine; `None` = fino alla fine del file.
+    pub end: Option<Duration>,
+    /// A fine segmento riparte da `start`, senza buchi.
+    pub looping: bool,
+}
+
+impl Segment {
+    fn is_whole(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Messaggi dal bus del player verso il canale.
 pub(crate) enum PlayerMsg {
     Eos,
@@ -39,36 +55,44 @@ pub(crate) struct Player {
 }
 
 /// Posizione e durata di un player, interrogabili senza tenere il lock del canale.
+/// Sono relative al segmento: la posizione parte da 0 all'inizio di `start`.
 #[derive(Clone)]
 pub(crate) struct Timing {
     pipeline: gst::Pipeline,
     is_image: bool,
+    segment: Segment,
 }
 
 impl Timing {
     pub(crate) fn position(&self) -> Option<Duration> {
         self.pipeline
             .query_position::<gst::ClockTime>()
-            .map(Duration::from)
+            .map(|p| Duration::from(p).saturating_sub(self.segment.start))
     }
 
     pub(crate) fn duration(&self) -> Option<Duration> {
         if self.is_image {
             return None;
         }
-        self.pipeline
-            .query_duration::<gst::ClockTime>()
-            .map(Duration::from)
+        let end = match self.segment.end {
+            Some(end) => end,
+            None => self
+                .pipeline
+                .query_duration::<gst::ClockTime>()
+                .map(Duration::from)?,
+        };
+        Some(end.saturating_sub(self.segment.start))
     }
 }
 
 impl Player {
-    /// Crea la pipeline e la porta in pausa sul primo frame. `on_msg` riceve EOS ed errori
-    /// da un thread dedicato.
+    /// Crea la pipeline e la porta in pausa sul primo frame del segmento. `on_msg` riceve
+    /// EOS ed errori da un thread dedicato. Le immagini ignorano il segmento.
     pub(crate) fn open(
         path: &Path,
         format: OutputFormat,
         volume: f64,
+        segment: Segment,
         on_msg: impl Fn(u64, PlayerMsg) + Send + 'static,
     ) -> Result<Self> {
         let path = path
@@ -79,6 +103,15 @@ impl Player {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| IMAGE_EXT.contains(&e.to_ascii_lowercase().as_str()));
+
+        let segment = if is_image {
+            Segment::default()
+        } else {
+            segment
+        };
+        if segment.end.is_some_and(|end| end <= segment.start) {
+            bail!("la fine della clip deve venire dopo l'inizio");
+        }
 
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let producer = format!("playout-clip-{id}");
@@ -136,11 +169,20 @@ impl Player {
             }
         });
 
+        let looping = pipeline.downgrade();
         bus::spawn(
             format!("player-{id}-bus"),
             &pipeline,
             move |msg| match msg.view() {
                 gst::MessageView::Eos(_) => on_msg(id, PlayerMsg::Eos),
+                // Loop: si riparte senza flush, così l'uscita non vede buchi.
+                gst::MessageView::SegmentDone(_) => {
+                    if let Some(p) = looping.upgrade()
+                        && let Err(e) = seek_segment(&p, segment, Duration::ZERO, false)
+                    {
+                        on_msg(id, PlayerMsg::Error(format!("loop: {e:#}")));
+                    }
+                }
                 gst::MessageView::Error(e) => {
                     on_msg(id, PlayerMsg::Error(bus::text(&e.error(), e.debug())))
                 }
@@ -151,9 +193,17 @@ impl Player {
         let player = Self {
             id,
             path,
-            timing: Timing { pipeline, is_image },
+            timing: Timing {
+                pipeline,
+                is_image,
+                segment,
+            },
         };
         player.preroll()?;
+        if !segment.is_whole() {
+            seek_segment(player.pipeline(), segment, Duration::ZERO, true)?;
+            player.preroll()?;
+        }
         Ok(player)
     }
 
@@ -196,14 +246,9 @@ impl Player {
         }
     }
 
+    /// Salta a `position` dall'inizio del segmento; fine e loop restano.
     pub(crate) fn seek(&self, position: Duration) -> Result<()> {
-        self.pipeline()
-            .seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::ClockTime::try_from(position)?,
-            )
-            .context("seek non riuscito")?;
-        Ok(())
+        seek_segment(self.pipeline(), self.timing.segment, position, true)
     }
 }
 
@@ -211,6 +256,32 @@ impl Drop for Player {
     fn drop(&mut self) {
         bus::stop(self.pipeline());
     }
+}
+
+/// Seek dentro il segmento, a `offset` dal suo inizio. Con il loop il seek è di tipo
+/// SEGMENT: alla fine arriva `SegmentDone` invece di EOS.
+fn seek_segment(
+    pipeline: &gst::Pipeline,
+    segment: Segment,
+    offset: Duration,
+    flush: bool,
+) -> Result<()> {
+    let mut flags = gst::SeekFlags::ACCURATE;
+    if flush {
+        flags |= gst::SeekFlags::FLUSH;
+    }
+    if segment.looping {
+        flags |= gst::SeekFlags::SEGMENT;
+    }
+    let start = gst::ClockTime::try_from(segment.start + offset)?;
+    let (stop_type, stop) = match segment.end {
+        Some(end) => (gst::SeekType::Set, Some(gst::ClockTime::try_from(end)?)),
+        None => (gst::SeekType::None, gst::ClockTime::NONE),
+    };
+    pipeline
+        .seek(1.0, flags, gst::SeekType::Set, Some(start), stop_type, stop)
+        .context("seek non riuscito")?;
+    Ok(())
 }
 
 /// Crea un bin da una descrizione, con l'ingresso libero come pad `sink`.
