@@ -42,8 +42,8 @@ pub struct RunArgs {
 /// Uscite NDI e audio: i flag vincono sulla configurazione.
 #[derive(clap::Args)]
 pub struct OutputArgs {
-    /// Uscita NDI, con il nome dato (default dalla configurazione, o "Playout").
-    #[arg(long, num_args = 0..=1, value_name = "NOME")]
+    /// Uscita NDI; `--ndi=NOME` per il nome (default dalla configurazione, o "Playout").
+    #[arg(long, num_args = 0..=1, require_equals = true, value_name = "NOME")]
     ndi: Option<Option<String>>,
     /// Scheda audio (nome, parte del nome o id da `playout audio-devices`).
     #[arg(long, value_name = "SCHEDA")]
@@ -526,6 +526,21 @@ mod tests {
         assert!(parse_time("").is_err());
         assert!(parse_time("a:10").is_err());
         assert!(parse_time("-3").is_err());
+    }
+
+    #[test]
+    fn ndi_non_mangia_il_file() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            run: RunArgs,
+        }
+        let c = Cli::try_parse_from(["x", "--ndi", "clip.mp4"]).unwrap();
+        assert_eq!(c.run.outputs.ndi, Some(None));
+        assert_eq!(c.run.file, Some(PathBuf::from("clip.mp4")));
+        let c = Cli::try_parse_from(["x", "--ndi=Sala A"]).unwrap();
+        assert_eq!(c.run.outputs.ndi, Some(Some("Sala A".into())));
     }
 
     #[test]

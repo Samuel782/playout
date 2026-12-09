@@ -32,7 +32,7 @@ scripts/make-test-media.sh                 # clip di prova in testmedia/ (solo m
 l'ultimo frame, oppure nero con `load <file> black`.
 
 Uscite: l'audio va sulla scheda di default (`--audio-device`, `--audio-channels L,R`,
-`--audio-offset ms` per allinearla, `--no-audio` per toglierla). `--ndi [nome]` aggiunge
+`--audio-offset ms` per allinearla, `--no-audio` per toglierla). `--ndi` (o `--ndi=nome`) aggiunge
 una sorgente NDI con video e audio; serve il runtime NDI (NDI Tools), `doctor` dice se c'è.
 Gli stessi valori si mettono nella configurazione:
 
