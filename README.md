@@ -87,17 +87,45 @@ riproduzione.
 playout serve -p evento.playout [--windowed | --no-window] [--ndi] [--port 7480] [--lan]
 ```
 
-- `http://127.0.0.1:7480/`: pagina di debug con l'albero, cue/take/pausa/nero/stop, la
-  posizione, il VU e l'upload dei file. Aprila in due schede: vedi la stessa cosa.
+- `http://127.0.0.1:7480/`: la UI operatore (vedi sotto). `/debug`: la pagina di prova
+  della Fase 4.
 - `ws://…/ws`: WebSocket. Alla connessione arriva `snapshot`; poi `project` a ogni modifica,
   `playback` (4 volte al secondo mentre va), `ended`, `clip_error`, `levels`. I comandi sono
-  `{"id": 1, "cmd": "cue", "item": "<id>"}` (anche `take`, `pause`, `resume`, `seek` con `ms`,
-  `black`, `stop`, `volume`, `add_room`, `add_session`, `add_panel`, `add_speaker`,
-  `add_item`) e tornano con una `reply`. Formato completo in
-  `crates/playout-server/src/protocol.rs`.
+  `{"id": 1, "cmd": "cue", "item": "<id>"}` (anche `take`, `next`, `auto_next`, `pause`,
+  `resume`, `seek` con `ms`, `black`, `stop`, `volume`, gli `add_*`, `rename`, `set_panel`,
+  `set_speaker`, `set_item`, `remove`, `move`) e tornano con una `reply`, nell'ordine in cui
+  sono partiti. Formato completo in `crates/playout-server/src/protocol.rs`; i tipi
+  TypeScript sono generati in `web/src/lib/types` (ts-rs, dai test).
 - `POST /media?name=clip.mp4` con il file come corpo: lo aggiunge alla libreria.
 - `GET /thumbs/<id>.jpg`: miniatura di un media.
+- `GET /program.jpg`, `/program.mjpg`: anteprima del program (480 px, 10 fps).
 
 Di default ascolta solo su questo computer; `--lan` lo apre alla rete locale (per ora senza
 password: la Fase 10 aggiunge i ruoli). La porta di default è `server_port` della
 configurazione.
+
+## UI operatore
+
+Svelte 5 in `web/`, servita dal server (compilata dentro il binario se `web/dist` esiste
+al momento della build).
+
+```bash
+cd web && npm ci && npm run build      # poi ricompila playout
+npm run dev                            # sviluppo: Vite su :5173, proxy verso :7480
+```
+
+Rundown ad albero con drag & drop (anche di file dal computer), libreria, preview e program,
+timer trascorso/rimanente, ispettore (in/out, loop, volume, fine). Tastiera: Spazio TAKE,
+N NEXT, P pausa, B nero, Esc STOP, frecce per muoversi, Invio per il cue.
+
+## App desktop
+
+`apps/playout-desktop` (Tauri 2): una pagina iniziale per scegliere o creare il progetto e
+le uscite (schermo, NDI, rete), poi canale e server dentro l'app e la UI operatore nella
+finestra. L'uscita è una finestra nativa senza webview.
+
+```bash
+cd web && npm run dev &                 # in debug l'app carica la UI da Vite
+cargo run -p playout-desktop
+cargo tauri build                       # pacchetto (serve tauri-cli)
+```

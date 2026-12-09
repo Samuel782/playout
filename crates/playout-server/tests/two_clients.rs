@@ -301,6 +301,22 @@ async fn rundown_next_e_modifiche() {
     let addr = start(&dir).await;
     let mut ws = connect(&addr).await;
 
+    // I comandi di un client vanno in ordine, anche mandati tutti insieme.
+    for (i, name) in ["A", "B", "C"].iter().enumerate() {
+        send(
+            &mut ws,
+            json!({"id": 100 + i, "cmd": "add_room", "name": name}),
+        )
+        .await;
+    }
+    until(&mut ws, "ultima sala", |v| is(v, "reply") && v["id"] == 102).await;
+    let p = Project::load(&dir).unwrap();
+    let names: Vec<_> = p.rooms.iter().skip(1).map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["A", "B", "C"]);
+    for r in &p.rooms[1..] {
+        ok(&mut ws, 200, json!({"cmd": "remove", "node": r.id})).await;
+    }
+
     // Secondo contributo: pezzo di 400 ms in nero alla fine.
     let second = ok(
         &mut ws,

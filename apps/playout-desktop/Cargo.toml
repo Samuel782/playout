@@ -1,0 +1,30 @@
+[package]
+name = "playout-desktop"
+description = "App di Playout: apre un progetto, le uscite della sala e la UI operatore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "playout-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+playout-core.workspace = true
+playout-engine.workspace = true
+playout-server.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

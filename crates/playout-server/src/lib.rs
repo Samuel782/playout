@@ -5,7 +5,8 @@
 //! - `POST /media?name=…`: upload di un media nella libreria.
 //! - `GET /thumbs/<id>.jpg`: miniatura di un media.
 //! - `GET /program.mjpg`, `GET /program.jpg`: anteprima del program (vedi [`Preview`]).
-//! - `GET /`: pagina di debug per provare il server dal browser.
+//! - `GET /`: UI operatore (da `web/`, incorporata se compilata); `GET /debug`: pagina di
+//!   prova minima.
 //!
 //! Il server non apre finestre: riceve un [`Channel`] già pronto, così la CLI o l'app
 //! decidono le uscite.
@@ -14,6 +15,7 @@ mod app;
 mod http;
 mod preview;
 pub mod protocol;
+mod ui;
 mod ws;
 
 use std::future::Future;
@@ -57,7 +59,7 @@ impl Server {
 
     pub fn router(&self) -> Router {
         Router::new()
-            .route("/", get(|| async { Html(include_str!("debug.html")) }))
+            .route("/debug", get(|| async { Html(include_str!("debug.html")) }))
             .route("/ws", get(ws::upgrade))
             .route("/thumbs/{file}", get(http::thumb))
             .route("/program.jpg", get(preview::jpeg))
@@ -66,6 +68,7 @@ impl Server {
                 "/media",
                 post(http::upload).layer(DefaultBodyLimit::disable()),
             )
+            .fallback(get(ui::file))
             .with_state(self.app.clone())
     }
 

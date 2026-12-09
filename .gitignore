@@ -3,3 +3,7 @@
 *.png
 !docs/**/*.png
 testmedia/
+/web/node_modules
+/web/dist
+!apps/playout-desktop/icons/*.png
+/apps/playout-desktop/gen

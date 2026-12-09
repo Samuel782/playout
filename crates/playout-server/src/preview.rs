@@ -77,8 +77,14 @@ pub(crate) async fn mjpeg(State(app): State<Arc<App>>) -> Response {
     // Il primo frame subito, poi uno per ogni frame nuovo. Un client lento salta frame.
     rx.mark_changed();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.changed().await.ok()?;
-        let frame = rx.borrow_and_update().clone();
+        // Prima del primo frame del canale il valore è vuoto: non è un JPEG.
+        let frame = loop {
+            rx.changed().await.ok()?;
+            let frame = rx.borrow_and_update().clone();
+            if !frame.is_empty() {
+                break frame;
+            }
+        };
         let mut part = format!(
             "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
             frame.len()

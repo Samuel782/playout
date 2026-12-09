@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "La finestra principale, solo sulla pagina iniziale dell'app (non sul server).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

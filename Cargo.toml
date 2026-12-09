@@ -33,6 +33,7 @@ axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "net", "signal", "time"] }
 futures-util = "0.3"
 tokio-tungstenite = "0.30"
+include_dir = "0.7"
 ts-rs = { version = "12", features = ["no-serde-warnings"] }
 
 [workspace.lints.rust]

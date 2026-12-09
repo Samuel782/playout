@@ -20,16 +20,24 @@ async fn client(app: Arc<App>, mut socket: WebSocket) {
     // Prima l'iscrizione, poi lo snapshot: così non si perde niente in mezzo.
     let mut events = app.events.subscribe();
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
+    // I comandi di un client si eseguono in ordine, uno dopo l'altro, su un task a parte:
+    // intanto gli eventi continuano ad arrivare.
+    let (queue, requests) = mpsc::unbounded_channel();
+    // Finisce quando il client se ne va (la coda si chiude).
+    tokio::spawn(work(app.clone(), requests, reply_tx));
     if socket.send(Message::Text(app.snapshot())).await.is_err() {
         return;
     }
     loop {
         let out = tokio::select! {
             msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(text))) => {
-                    command(&app, &text, reply_tx.clone());
-                    continue;
-                }
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<Request>(&text) {
+                    Ok(request) => {
+                        let _ = queue.send(request);
+                        continue;
+                    }
+                    Err(e) => invalid(&text, &e),
+                },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => continue,
             },
@@ -46,29 +54,32 @@ async fn client(app: Arc<App>, mut socket: WebSocket) {
     }
 }
 
-/// Esegue il comando su un thread a parte (può bloccare) e manda la risposta al client.
-fn command(app: &Arc<App>, text: &str, replies: mpsc::UnboundedSender<Utf8Bytes>) {
-    let request: Request = match serde_json::from_str(text) {
-        Ok(r) => r,
-        Err(e) => {
-            // Anche un comando sbagliato ha diritto alla sua risposta, se ha un id.
-            let id = serde_json::from_str::<serde_json::Value>(text)
-                .ok()
-                .and_then(|v| v.get("id")?.as_u64())
-                .unwrap_or(0);
-            let _ = replies.send(reply(id, Err(format!("comando non valido: {e}"))));
-            return;
-        }
-    };
-    let app = app.clone();
-    tokio::spawn(async move {
+/// Risposta a un comando che non si legge. Ha l'id del comando, se c'è.
+fn invalid(text: &str, e: &serde_json::Error) -> Utf8Bytes {
+    let id = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("id")?.as_u64())
+        .unwrap_or(0);
+    reply(id, Err(format!("comando non valido: {e}")))
+}
+
+/// Esegue i comandi di un client in ordine, su un thread a parte (possono bloccare).
+async fn work(
+    app: Arc<App>,
+    mut requests: mpsc::UnboundedReceiver<Request>,
+    replies: mpsc::UnboundedSender<Utf8Bytes>,
+) {
+    while let Some(request) = requests.recv().await {
+        let app = app.clone();
         let id = request.id;
         let result = tokio::task::spawn_blocking(move || app.execute(request.command))
             .await
             .map_err(|_| "comando interrotto".to_string())
             .and_then(|r| r.map_err(|e| format!("{e:#}")));
-        let _ = replies.send(reply(id, result));
-    });
+        if replies.send(reply(id, result)).is_err() {
+            break;
+        }
+    }
 }
 
 fn reply(id: u64, result: Result<Option<String>, String>) -> Utf8Bytes {

@@ -58,6 +58,20 @@ jobs:
           "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
+      # La UI web va costruita prima di Rust: il server la include nel binario.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: UI web (build e controllo)
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npm run check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

@@ -222,7 +222,7 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
   pausa, nero). Ogni modifica salva `project.json` e manda il progetto intero a tutti
   (pochi KB). La riproduzione si manda quando cambia, controllata 4 volte al secondo; i
   livelli audio al massimo 10 volte al secondo. Un client che resta indietro riceve un
-  nuovo snapshot. Pagina di debug su `/` per provare dal browser.
+  nuovo snapshot. Pagina di debug (ora su `/debug`) per provare dal browser.
 - *Da sapere:*
   - I comandi girano su un thread a parte (il cue fa il preroll) e quelli del canale
     passano uno alla volta: un take dato durante un cue aspetta il cue e manda in onda
@@ -232,15 +232,27 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
     avvengono fuori dal lock: intanto gli altri comandi vanno avanti. Un ingest alla volta.
   - Si ascolta su `127.0.0.1:<server_port>` (7480); `--lan` apre alla rete. Niente
     autenticazione fino alla Fase 10.
-- *Aperti:* in/out e loop del contributo (il motore non li ha ancora); tipi TypeScript
-  generati (Fase 5); togliere o spostare elementi; avanzamento dell'upload; prova su
-  Windows.
+- *Aperti:* prova su Windows. (In/out e loop, tipi TypeScript, togliere e spostare,
+  avanzamento dell'upload: fatti nella Fase 5.)
 
 ### Fase 5 — UI operatore
 - App Tauri: rundown ad albero (sessione → panel → relatore → contributi), drag & drop dei
   file, preview/program, pulsanti TAKE/NEXT/STOP, timer del contributo (trascorso/rimanente).
 - Scorciatoie da tastiera per la regia.
 - ✅ *Fatto quando:* si gestisce un'intera sessione di prova solo dalla UI.
+
+**Stato: fatta.**
+- *Motore:* in/out e loop del contributo (seek di segmento, re-seek senza flush a fine
+  giro); uscita `JpegPreview` per l'anteprima del program.
+- *Server:* `next` e `auto_next`, modifiche (`rename`, `set_*`, `remove`, `move`, rifiutati
+  sull'elemento in onda o pronto), `/program.mjpg`, comandi di un client in ordine. Tipi
+  TypeScript generati con ts-rs (la CI controlla che siano aggiornati).
+- *UI web* (Svelte 5, `web/`): servita dal server su `/`, la stessa nel browser e nell'app.
+- *App Tauri* (`apps/playout-desktop`): pagina iniziale (progetto, schermo, NDI, rete),
+  canale e server dentro l'app, finestra d'uscita nativa senza webview (se la UI si blocca
+  l'uscita continua). Chiudere la finestra principale chiude tutto.
+- *Aperti:* prova su Windows dell'app; pacchetto firmato; nomi degli schermi su macOS
+  (Tauri dà un numero); anteprima del preview (ora è la miniatura).
 
 ### Fase 6 — Slide
 - PDF → render alla risoluzione di uscita (anche 4K), cache delle pagine, avanti/indietro

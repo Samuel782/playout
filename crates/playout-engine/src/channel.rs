@@ -274,6 +274,16 @@ impl Channel {
         drop(old);
     }
 
+    /// Spegne il canale: toglie le clip e ferma l'uscita. Da chiamare prima di chiudere la
+    /// finestra di uscita, se altri thread tengono ancora una copia del canale.
+    pub fn shutdown(&self) {
+        let mut st = self.inner.lock();
+        let clips = (st.current.take(), st.cued.take());
+        drop(st);
+        drop(clips);
+        let _ = self.inner.output.pipeline.set_state(gst::State::Null);
+    }
+
     /// Volume della clip in onda (1.0 = invariato).
     pub fn set_volume(&self, volume: f64) -> Result<()> {
         self.inner
