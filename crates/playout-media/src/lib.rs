@@ -1,0 +1,253 @@
+//! Ingest dei media: copia nella cartella del progetto, lettura delle info (Discoverer di
+//! GStreamer), miniatura e preflight.
+//!
+//! La miniatura decodifica davvero un frame: se non riesce, il media è in errore anche
+//! quando le info sembrano buone.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use gstreamer as gst;
+use gstreamer_pbutils as pbutils;
+use gstreamer_pbutils::prelude::*;
+use playout_core::Project;
+use playout_core::config::OutputFormat;
+use playout_core::preflight::{self, AudioInfo, MediaInfo, MediaKind, Preflight, VideoInfo};
+use playout_core::project::{self, Id, MEDIA_DIR, Media};
+
+/// Larghezza delle miniature.
+pub const THUMB_WIDTH: u32 = 320;
+/// Tempo massimo per leggere un file o fare la miniatura.
+const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(15);
+
+/// Copia `source` nel progetto in `dir`, lo analizza e lo aggiunge alla libreria.
+/// Se lo stesso file c'è già, restituisce quello senza copiarlo di nuovo.
+pub fn ingest(dir: &Path, project: &mut Project, source: &Path) -> Result<Id> {
+    let source = &std::path::absolute(source)?;
+    let size = std::fs::metadata(source)
+        .with_context(|| format!("lettura di {}", source.display()))?
+        .len();
+    for m in &project.media {
+        if m.size == size && same_content(source, &project::media_path(dir, m))? {
+            return Ok(m.id.clone());
+        }
+    }
+    let file = free_name(&dir.join(MEDIA_DIR), source)?;
+    let dest = dir.join(MEDIA_DIR).join(&file);
+    // Copia su un nome provvisorio: un file a metà non sembra mai un media buono.
+    let part = dest.with_extension("part");
+    std::fs::copy(source, &part).with_context(|| format!("copia di {}", source.display()))?;
+    std::fs::rename(&part, &dest)?;
+
+    let mut media = Media {
+        id: project.new_id(),
+        file,
+        source: source.display().to_string(),
+        size,
+        info: None,
+        preflight: Preflight::default(),
+    };
+    analyze(dir, &mut media, &project.format);
+    let id = media.id.clone();
+    project.media.push(media);
+    Ok(id)
+}
+
+/// Rilegge il media, rifà miniatura e preflight (es. dopo un cambio di formato).
+pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
+    let path = project::media_path(dir, media);
+    let thumb = project::thumb_path(dir, &media.id);
+    media.info = None;
+    media.preflight = Preflight::default();
+    let info = match probe(&path) {
+        Ok(info) => info,
+        Err(e) => {
+            media.preflight.error(format!("non si legge: {e:#}"));
+            return;
+        }
+    };
+    media.preflight = preflight::check(&info, format);
+    if let Some(v) = &info.video
+        && let Err(e) = thumbnail(&path, &info, v, &thumb)
+    {
+        media.preflight.error(format!("non si decodifica: {e:#}"));
+    }
+    media.info = Some(info);
+}
+
+/// Legge codec, dimensioni, frame rate, durata e audio.
+pub fn probe(path: &Path) -> Result<MediaInfo> {
+    gst::init()?;
+    let uri = uri(path)?;
+    let discoverer = pbutils::Discoverer::new(TIMEOUT)?;
+    let info = discoverer.discover_uri(&uri)?;
+    if info.result() != pbutils::DiscovererResult::Ok {
+        let missing = info.missing_elements_installer_details();
+        bail!("{:?} {}", info.result(), missing.join(", "));
+    }
+    let video = info.video_streams().into_iter().next();
+    let kind = match &video {
+        Some(v) if v.is_image() => MediaKind::Image,
+        _ => MediaKind::Video,
+    };
+    let duration_ms = info
+        .duration()
+        .map(|d| d.mseconds())
+        .filter(|_| kind == MediaKind::Video);
+    Ok(MediaInfo {
+        kind,
+        container: info
+            .container_streams()
+            .first()
+            .and_then(|s| describe(s.upcast_ref())),
+        duration_ms,
+        video: video.map(|v| {
+            let fps = v.framerate();
+            VideoInfo {
+                codec: describe(v.upcast_ref()).unwrap_or_default(),
+                width: v.width(),
+                height: v.height(),
+                fps_num: fps.numer().max(0) as u32,
+                fps_den: fps.denom().max(0) as u32,
+                interlaced: v.is_interlaced(),
+            }
+        }),
+        audio: info.audio_streams().first().map(|a| AudioInfo {
+            codec: describe(a.upcast_ref()).unwrap_or_default(),
+            channels: a.channels(),
+            rate: a.sample_rate(),
+        }),
+    })
+}
+
+fn uri(path: &Path) -> Result<gst::glib::GString> {
+    let path = std::path::absolute(path)?;
+    gst::glib::filename_to_uri(&path, None).context("percorso non valido")
+}
+
+fn describe(stream: &pbutils::DiscovererStreamInfo) -> Option<String> {
+    let caps = stream.caps()?;
+    Some(pbutils::pb_utils_get_codec_description(&caps).to_string())
+}
+
+/// Miniatura JPEG larga [`THUMB_WIDTH`], presa al 10% della durata (le immagini intere).
+pub fn thumbnail(path: &Path, info: &MediaInfo, video: &VideoInfo, out: &Path) -> Result<()> {
+    gst::init()?;
+    let height = (THUMB_WIDTH * video.height / video.width.max(1)).max(2) & !1;
+    let sink = gst::parse::bin_from_description(
+        &format!(
+            "videoconvert ! videoscale \
+             ! video/x-raw,width={THUMB_WIDTH},height={height},pixel-aspect-ratio=1/1 \
+             ! jpegenc ! fakesink name=jpeg"
+        ),
+        true,
+    )?;
+    let playbin = gst::ElementFactory::make("playbin")
+        .property("uri", uri(path)?)
+        .property("video-sink", &sink)
+        .property("audio-sink", gst::ElementFactory::make("fakesink").build()?)
+        .build()?;
+    let result = (|| {
+        playbin.set_state(gst::State::Paused)?;
+        wait_preroll(&playbin)?;
+        if let Some(ms) = info.duration_ms.filter(|_| info.kind == MediaKind::Video) {
+            playbin.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_mseconds(ms / 10),
+            )?;
+            wait_preroll(&playbin)?;
+        }
+        let jpeg = sink.by_name("jpeg").context("fakesink")?;
+        let sample = jpeg
+            .property::<Option<gst::Sample>>("last-sample")
+            .context("nessun frame")?;
+        let buffer = sample.buffer().context("frame vuoto")?;
+        let map = buffer.map_readable()?;
+        std::fs::write(out, map.as_slice())
+            .with_context(|| format!("scrittura di {}", out.display()))
+    })();
+    let _ = playbin.set_state(gst::State::Null);
+    result
+}
+
+/// Aspetta che la pipeline in pausa abbia un frame pronto.
+fn wait_preroll(pipeline: &gst::Element) -> Result<()> {
+    let bus = pipeline.bus().context("bus")?;
+    let msg = bus
+        .timed_pop_filtered(
+            TIMEOUT,
+            &[gst::MessageType::AsyncDone, gst::MessageType::Error],
+        )
+        .context("tempo scaduto")?;
+    match msg.view() {
+        gst::MessageView::Error(e) => Err(anyhow!("{}", e.error())),
+        _ => Ok(()),
+    }
+}
+
+/// Nome libero in `media_dir`: quello originale, o con `-2`, `-3`… prima dell'estensione.
+fn free_name(media_dir: &Path, source: &Path) -> Result<String> {
+    let name = source.file_name().context("il percorso non è un file")?;
+    let stem = source.file_stem().unwrap_or(name).to_string_lossy();
+    let ext = source
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()));
+    let ext = ext.as_deref().unwrap_or("");
+    (1..)
+        .map(|n| match n {
+            1 => name.to_string_lossy().into_owned(),
+            n => format!("{stem}-{n}{ext}"),
+        })
+        .find(|n| !media_dir.join(n).exists())
+        .context("nessun nome libero")
+}
+
+/// Stessi byte? Si chiama solo con file della stessa dimensione.
+fn same_content(a: &Path, b: &Path) -> Result<bool> {
+    let (Ok(mut a), Ok(mut b)) = (File::open(a), File::open(b)) else {
+        return Ok(false);
+    };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = read_full(&mut a, &mut ba)?;
+        if n != read_full(&mut b, &mut bb)? || ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full(f: &mut File, buf: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nomi_liberi() {
+        let dir = std::env::temp_dir().join(format!("playout-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new("/x/clip.mp4");
+        assert_eq!(free_name(&dir, src).unwrap(), "clip.mp4");
+        std::fs::write(dir.join("clip.mp4"), "a").unwrap();
+        std::fs::write(dir.join("clip-2.mp4"), "b").unwrap();
+        assert_eq!(free_name(&dir, src).unwrap(), "clip-3.mp4");
+        assert_eq!(free_name(&dir, Path::new("/x/LEGGIMI")).unwrap(), "LEGGIMI");
+        assert!(same_content(&dir.join("clip.mp4"), &dir.join("clip.mp4")).unwrap());
+        assert!(!same_content(&dir.join("clip.mp4"), &dir.join("clip-2.mp4")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

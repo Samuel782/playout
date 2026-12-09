@@ -1,6 +1,6 @@
 [package]
 name = "playout-core"
-description = "Modello dati, configurazione e logging condivisi"
+description = "Modello dati, progetto, preflight, configurazione e logging condivisi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 directories.workspace = true
 tracing.workspace = true

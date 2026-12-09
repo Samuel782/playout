@@ -12,22 +12,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
+use playout_core::EndAction;
 use playout_core::config::OutputFormat;
 
 use crate::lock;
 use crate::output::{Output, ProgramStats, SinkStats};
 use crate::outputs::{AudioLevels, OutputTarget};
 use crate::player::{Player, PlayerMsg};
-
-/// Cosa succede quando la clip finisce.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum EndAction {
-    /// Resta l'ultimo frame.
-    #[default]
-    Hold,
-    /// Si va in nero.
-    Black,
-}
 
 /// Impostazioni di una clip.
 #[derive(Debug, Clone, Copy, PartialEq)]

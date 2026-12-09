@@ -1,7 +1,10 @@
-//! Tipi condivisi da tutti i crate di Playout: configurazione e logging.
-//! Il modello dati (Evento → Sala → … → Contributo) arriva nella Fase 3.
+//! Tipi condivisi da tutti i crate di Playout: configurazione, logging, progetto e regole
+//! di preflight. Nessuna dipendenza da GStreamer.
 
 pub mod config;
 pub mod logging;
+pub mod preflight;
+pub mod project;
 
 pub use config::Config;
+pub use project::{EndAction, Project};

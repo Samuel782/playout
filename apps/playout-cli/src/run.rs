@@ -414,7 +414,7 @@ fn parse_load(rest: &str) -> Result<(&str, ClipOptions)> {
     Ok((path, options))
 }
 
-fn parse_volume(s: &str) -> Result<f64> {
+pub(crate) fn parse_volume(s: &str) -> Result<f64> {
     let v: f64 = s
         .trim()
         .parse()
@@ -467,7 +467,7 @@ fn parse_time(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs_f64(secs))
 }
 
-fn fmt_time(d: Duration) -> String {
+pub(crate) fn fmt_time(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}.{}", s / 60, s % 60, d.subsec_millis() / 100)
 }

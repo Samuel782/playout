@@ -1,3 +1,4 @@
+mod project;
 mod run;
 
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ enum Command {
     },
     /// Apre l'uscita fullscreen e legge i comandi dal terminale (`help` per l'elenco).
     Run(run::RunArgs),
+    /// Progetto dell'evento: sale, sessioni, panel, relatori, contributi e preflight.
+    Project(project::ProjectArgs),
 }
 
 /// `1080p50` → 1920x1080 @ 50. Solo formati 16:9.
@@ -83,6 +86,7 @@ fn main() -> anyhow::Result<()> {
             files,
         } => run::bench(format.unwrap_or(config.output), &outputs, &config, &files),
         Command::Run(args) => run::run(args, &config),
+        Command::Project(args) => project::run(args, &config),
     }
 }
 

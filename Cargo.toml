@@ -12,16 +12,19 @@ license = "UNLICENSED"
 playout-core = { path = "crates/playout-core" }
 playout-engine = { path = "crates/playout-engine" }
 playout-web = { path = "crates/playout-web" }
+playout-media = { path = "crates/playout-media" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+serde_json = "1"
 directories = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gstreamer = "0.25"
 gstreamer-video = "0.25"
+gstreamer-pbutils = "0.25"
 wry = "0.58"
 tao = "0.38"
 raw-window-handle = "0.6"

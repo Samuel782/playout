@@ -1,0 +1,118 @@
+//! Ingest di file veri generati con GStreamer: copia, info, miniatura e preflight.
+
+use std::path::{Path, PathBuf};
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use playout_core::Project;
+use playout_core::config::OutputFormat;
+use playout_core::preflight::{Level, MediaKind};
+use playout_core::project::{self, MEDIA_DIR};
+
+fn render(description: &str, out: &Path) {
+    gst::init().unwrap();
+    // Il percorso va come proprietà: nel testo della pipeline le `\` di Windows sono escape.
+    let p = gst::parse::launch(&format!("{description} ! filesink name=out"))
+        .unwrap()
+        .downcast::<gst::Bin>()
+        .unwrap();
+    p.by_name("out").unwrap().set_property("location", out);
+    p.set_state(gst::State::Playing).unwrap();
+    let msg = p
+        .bus()
+        .unwrap()
+        .timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        )
+        .expect("timeout generando il media");
+    assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+    p.set_state(gst::State::Null).unwrap();
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("playout-media-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn is_jpeg(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|b| b.starts_with(&[0xff, 0xd8]))
+}
+
+#[test]
+fn ingest_e_preflight() {
+    let src = temp("src");
+    let clip = src.join("clip.avi");
+    // 640x360 a 25 fps, audio mono: due avvisi su un'uscita 1080p50.
+    render(
+        "audiotestsrc num-buffers=50 samplesperbuffer=960 \
+         ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! mux. \
+         videotestsrc num-buffers=50 ! video/x-raw,width=640,height=360,framerate=25/1 \
+         ! jpegenc ! avimux name=mux",
+        &clip,
+    );
+    let image = src.join("slide.png");
+    render(
+        "videotestsrc num-buffers=1 ! video/x-raw,width=1920,height=1080 ! pngenc",
+        &image,
+    );
+    let broken = src.join("rotto.mp4");
+    std::fs::write(&broken, vec![7u8; 4096]).unwrap();
+
+    let dir = temp("proj").join("evento.playout");
+    let format = OutputFormat {
+        width: 1920,
+        height: 1080,
+        fps: 50,
+    };
+    let mut p = Project::create(&dir, "Prova", format).unwrap();
+
+    let id = playout_media::ingest(&dir, &mut p, &clip).unwrap();
+    let m = p.media(&id).unwrap();
+    assert_eq!(m.file, "clip.avi");
+    assert!(project::media_path(&dir, m).is_file());
+    let info = m.info.as_ref().expect("info");
+    assert_eq!(info.kind, MediaKind::Video);
+    let d = info.duration_ms.unwrap();
+    assert!((1900..=2100).contains(&d), "durata {d}");
+    let v = info.video.as_ref().unwrap();
+    assert_eq!(
+        (v.width, v.height, v.fps_label().as_str()),
+        (640, 360, "25")
+    );
+    assert_eq!(info.audio.as_ref().unwrap().channels, 1);
+    assert_eq!(m.preflight.status(), Level::Warning, "{:?}", m.preflight);
+    assert_eq!(m.preflight.0.len(), 2, "{:?}", m.preflight);
+    assert!(is_jpeg(&project::thumb_path(&dir, &id)));
+
+    // Lo stesso file non si copia due volte.
+    assert_eq!(playout_media::ingest(&dir, &mut p, &clip).unwrap(), id);
+    assert_eq!(p.media.len(), 1);
+
+    let id = playout_media::ingest(&dir, &mut p, &image).unwrap();
+    let m = p.media(&id).unwrap();
+    assert_eq!(m.info.as_ref().unwrap().kind, MediaKind::Image);
+    assert_eq!(m.preflight.status(), Level::Ok, "{:?}", m.preflight);
+    assert!(is_jpeg(&project::thumb_path(&dir, &id)));
+
+    let broken_id = playout_media::ingest(&dir, &mut p, &broken).unwrap();
+    let m = p.media(&broken_id).unwrap();
+    assert_eq!(m.preflight.status(), Level::Error);
+    assert!(m.info.is_none());
+
+    // Conta il contenuto, non il nome.
+    let other = temp("src2").join("clip.avi");
+    std::fs::copy(&broken, &other).unwrap();
+    assert_eq!(playout_media::ingest(&dir, &mut p, &other).unwrap(), broken_id);
+    assert_eq!(p.media.len(), 3);
+    // Un file diverso con lo stesso nome prende un suffisso.
+    std::fs::write(&other, vec![8u8; 10]).unwrap();
+    let id = playout_media::ingest(&dir, &mut p, &other).unwrap();
+    assert_eq!(p.media(&id).unwrap().file, "clip-2.avi");
+
+    p.save(&dir).unwrap();
+    assert_eq!(Project::load(&dir).unwrap(), p);
+    assert_eq!(std::fs::read_dir(dir.join(MEDIA_DIR)).unwrap().count(), 4);
+}

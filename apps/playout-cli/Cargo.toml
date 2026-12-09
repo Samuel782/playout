@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 playout-core.workspace = true
 playout-engine.workspace = true
+playout-media.workspace = true
 raw-window-handle.workspace = true
 tao.workspace = true
 

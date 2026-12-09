@@ -53,3 +53,26 @@ buco più lungo fra due frame.
 `webcap` accetta `--url`, `--placement visible|offscreen|behind|covered|transparent`,
 `--seconds`, `--snapshot frame.ppm`. Su macOS chiede i permessi *Registrazione schermo* e
 *Registrazione audio di sistema* all'app da cui lo lanci (Terminale, IDE…).
+
+## Progetto dell'evento
+
+Un evento è una cartella (`evento.playout/`) con `project.json`, le copie dei media in
+`media/` e le miniature in `thumbs/`. Si crea e si riempie da riga di comando, dentro la
+cartella o con `-p cartella`:
+
+```bash
+playout project new evento.playout --name "Congresso 2026" --format 1080p50
+cd evento.playout
+playout project add sala "Sala A"
+playout project add sessione "Sala A" Mattina
+playout project add panel Mattina Apertura --ora 09:30 --moderatore "Anna Bianchi"
+playout project add relatore Apertura "Mario Rossi" --ruolo CEO --org ACME
+playout project add contributo "Mario Rossi" clip.mp4 slide.png [--nero] [--vol 0.8] [--loop]
+playout project show        # albero con lo stato dei media: ✓ ok, ⚠ avviso, ✗ errore
+playout project preflight   # riverifica tutto; esce con errore se un media non va
+```
+
+Sale, sessioni, panel e relatori si indicano per nome o per id (quello fra `[ ]` in `show`).
+`add contributo` copia il file nel progetto (una volta sola anche se usato più volte), legge
+le info, fa la miniatura decodificando un frame e controlla il file rispetto al formato
+d'uscita: risoluzione, proporzioni, frame rate, VFR, interlacciato, audio assente o mono.

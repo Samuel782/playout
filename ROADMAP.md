@@ -55,7 +55,7 @@ Principi:
 crates/
   playout-core/      # tipi di dominio, comandi, stato, persistenza (nessuna dipendenza GStreamer)
   playout-engine/    # pipeline GStreamer, output, audio
-  playout-media/     # ffprobe/gst-discoverer, thumbnail, pdfium, conversioni
+  playout-media/     # ingest: Discoverer, miniature, preflight; poi pdfium, conversioni
   playout-web/       # webview di sistema (wry) + cattura finestra, sezioni, pulizia, YouTube/Vimeo
   playout-gfx/       # renderer grafiche
   playout-obs/       # integrazione OBS
@@ -155,7 +155,7 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
   (`d3d11videosink` su HWND) mai provato su hardware; l'audio delle clip è scartato fino
   alla Fase 2 (fatto); frame rate frazionari (29,97/59,94) non ancora gestiti nel formato.
 
-### Fase 2 — Uscite NDI e audio *(fatta su Mac; da provare con OBS e su Windows)*
+### Fase 2 — Uscite NDI e audio *(fatta su Mac, provata con OBS; Windows da provare)*
 - Trait `Output`; uscita NDI (video + audio); uscita audio su device con selezione dei canali.
 - Metering audio (VU) esposto come eventi.
 - ✅ *Fatto quando:* OBS riceve la sorgente NDI con audio e lo stesso audio esce dalla
@@ -180,15 +180,32 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
 - *Misure su Mac M2 (7/12/2026):* scarto A/V nei probe sotto un frame; via NDI (ricevitore
   nello stesso processo) ~3 ms. Costo NDI: ~0,5 core a 1080p50, ~0,7 core a 2160p50, 0 frame
   scartati.
-- *Aperti:* prova con OBS e con una scheda multicanale vera; allineamento scheda/NDI in
+- *Aperti:* prova con una scheda multicanale vera; allineamento scheda/NDI in
   sala (`offset_ms`); Windows (`wasapi2sink`, NDI) mai provato su hardware.
 
-### Fase 3 — Progetto, ingest e preflight
+### Fase 3 — Progetto, ingest e preflight *(fatta su Mac)*
 - Modello dati completo in `playout-core` e persistenza della cartella progetto.
 - Ingest: copia dei media nel progetto, probe, miniature, controllo preflight (codec,
   risoluzione, VFR, audio assente/mono, durata) con stati ok / avviso / errore.
 - ✅ *Fatto quando:* si crea un evento con sale, panel e relatori da CLI e i media vengono
   verificati.
+- *Com'è fatto:* `playout-core` ha il modello (`Project` → `Room` → `Session` → `Panel` →
+  `Speaker` → `Item`, più la libreria `Media`) e le regole di preflight, funzioni pure senza
+  GStreamer. `project.json` ha un campo `version`; si salva su un file temporaneo e poi si
+  rinomina. Id casuali di 6 caratteri. Il nuovo crate `playout-media` copia il file
+  (`.part`, poi rinomina), legge le info con `Discoverer` e fa la miniatura con `playbin`
+  al 10% della durata: decodifica un frame vero, quindi se fallisce il media è in errore.
+  Un contributo punta a un media; lo stesso file (stessi byte) si copia una volta sola.
+  `EndAction` ora sta nel core e il motore la usa da lì.
+- *Da sapere:*
+  - Il preflight confronta i media con il formato del progetto (`format`), non con la
+    configurazione della macchina.
+  - Il frame rate va bene se uno è multiplo dell'altro (25 su 50, 50 su 25); 29.97 su 50
+    è un avviso. Le immagini non hanno regole di durata, frame rate o audio.
+  - Su macOS la copia usa `clonefile` (APFS): anche un 4K ProRes entra in meno di un secondo
+    se sta sullo stesso disco.
+- *Aperti:* niente comandi per togliere o spostare elementi (arrivano con la UI); copia in
+  parallelo e avanzamento con il server (Fase 4); `run` non legge ancora il progetto.
 
 ### Fase 4 — Server di controllo
 - `playout-server`: API WebSocket (comandi ed eventi) + HTTP (upload media, miniature).

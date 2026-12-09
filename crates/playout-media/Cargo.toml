@@ -1,0 +1,17 @@
+[package]
+name = "playout-media"
+description = "Ingest dei media: copia nel progetto, probe, miniature e preflight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gstreamer.workspace = true
+gstreamer-pbutils.workspace = true
+playout-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

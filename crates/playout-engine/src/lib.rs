@@ -21,13 +21,14 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::Context;
 use gstreamer as gst;
 
-pub use channel::{Channel, ClipOptions, EndAction, Event, Status};
+pub use channel::{Channel, ClipOptions, Event, Status};
 pub use health::{HealthReport, health_check, ndi_runtime};
 pub use output::{ProgramStats, SinkStats};
 pub use outputs::{
     AudioDevice, AudioDeviceInfo, AudioLevels, AudioProbe, FrameProbe, LEVEL_INTERVAL, Ndi,
     OutputTarget, SampleProbe, VideoProbe, VideoWindow, audio_devices, branch,
 };
+pub use playout_core::EndAction;
 
 /// Inizializza GStreamer. Si può chiamare più volte.
 pub fn init() -> anyhow::Result<()> {
