@@ -105,12 +105,26 @@ fn ingest_e_preflight() {
     // Conta il contenuto, non il nome.
     let other = temp("src2").join("clip.avi");
     std::fs::copy(&broken, &other).unwrap();
-    assert_eq!(playout_media::ingest(&dir, &mut p, &other).unwrap(), broken_id);
+    assert_eq!(
+        playout_media::ingest(&dir, &mut p, &other).unwrap(),
+        broken_id
+    );
     assert_eq!(p.media.len(), 3);
     // Un file diverso con lo stesso nome prende un suffisso.
     std::fs::write(&other, vec![8u8; 10]).unwrap();
     let id = playout_media::ingest(&dir, &mut p, &other).unwrap();
     assert_eq!(p.media(&id).unwrap().file, "clip-2.avi");
+
+    // Cambio di formato: solo le regole, la clip a 640x360p25 diventa giusta (resta mono).
+    p.format = OutputFormat {
+        width: 640,
+        height: 360,
+        fps: 25,
+    };
+    playout_media::recheck(&dir, &mut p);
+    let clip = &p.media[0];
+    assert_eq!(clip.preflight.0.len(), 1, "{:?}", clip.preflight);
+    assert_eq!(p.count_status(Level::Error), 2);
 
     p.save(&dir).unwrap();
     assert_eq!(Project::load(&dir).unwrap(), p);

@@ -31,7 +31,7 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "windowed")]
     no_window: bool,
     /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
-    #[arg(long, value_parser = crate::parse_format)]
+    #[arg(long)]
     format: Option<OutputFormat>,
     #[command(flatten)]
     outputs: OutputArgs,
@@ -162,13 +162,7 @@ pub fn bench(
     let labels: Vec<String> = targets.iter().map(|t| t.label()).collect();
     let (ch, events) = Channel::new(format, targets)?;
     ch.start()?;
-    println!(
-        "Uscita {}x{} @ {} fps → {}",
-        format.width,
-        format.height,
-        format.fps,
-        labels.join(", ")
-    );
+    println!("Uscita {format} → {}", labels.join(", "));
     for file in files {
         if let Err(e) = bench_one(&ch, &events, file) {
             println!("{:<24} ERRORE: {e:#}", file_name(file));
@@ -248,10 +242,7 @@ pub fn run(args: RunArgs, config: &Config) -> Result<()> {
     channel.start()?;
 
     println!(
-        "Uscita {}x{} @ {} fps → {}. Scrivi `help` per i comandi.",
-        format.width,
-        format.height,
-        format.fps,
+        "Uscita {format} → {}. Scrivi `help` per i comandi.",
         labels.join(", ")
     );
 

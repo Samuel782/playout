@@ -10,14 +10,16 @@
 //! ```
 
 use std::collections::hash_map::RandomState;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::OutputFormat;
-use crate::preflight::{MediaInfo, Preflight};
+use crate::preflight::{Level, MediaInfo, Preflight};
 
 pub const PROJECT_FILE: &str = "project.json";
 pub const MEDIA_DIR: &str = "media";
@@ -66,7 +68,7 @@ pub struct Panel {
     pub name: String,
     /// Orario previsto, `HH:MM`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start: Option<String>,
+    pub start: Option<TimeOfDay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moderator: Option<String>,
     #[serde(default)]
@@ -97,7 +99,7 @@ pub struct Item {
     pub in_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looping: bool,
     #[serde(default = "one")]
     pub volume: f64,
@@ -133,25 +135,60 @@ pub struct Media {
     pub preflight: Preflight,
 }
 
-fn is_false(b: &bool) -> bool {
-    !b
-}
-
 fn one() -> f64 {
     1.0
 }
 
-impl Item {
-    pub fn new(id: Id, media: Id) -> Self {
-        Self {
-            id,
-            media,
-            in_ms: None,
-            out_ms: None,
-            looping: false,
-            volume: 1.0,
-            end_action: EndAction::Hold,
-        }
+/// Orario del giorno, `HH:MM` nel JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TimeOfDay {
+    pub hour: u8,
+    pub minute: u8,
+}
+
+impl FromStr for TimeOfDay {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let parsed = s.split_once(':').and_then(|(h, m)| {
+            let two_digits = |x: &str| x.len() == 2 && x.bytes().all(|b| b.is_ascii_digit());
+            let ok = two_digits(h) && two_digits(m);
+            let (hour, minute) = (h.parse().ok()?, m.parse().ok()?);
+            (ok && hour < 24 && minute < 60).then_some(Self { hour, minute })
+        });
+        parsed.with_context(|| format!("orario atteso come HH:MM, es. 09:30 (non {s:?})"))
+    }
+}
+
+impl TryFrom<String> for TimeOfDay {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<TimeOfDay> for String {
+    fn from(t: TimeOfDay) -> Self {
+        t.to_string()
+    }
+}
+
+impl fmt::Display for TimeOfDay {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+impl Speaker {
+    /// Ruolo e organizzazione, es. `CEO, ACME`.
+    pub fn subtitle(&self) -> Option<String> {
+        let parts: Vec<&str> = [self.role.as_deref(), self.organization.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 
@@ -216,85 +253,174 @@ impl Project {
     }
 
     fn ids(&self) -> impl Iterator<Item = &str> {
-        let media = self.media.iter().map(|m| m.id.as_str());
-        let rooms = self.rooms.iter().flat_map(|r| {
-            std::iter::once(r.id.as_str()).chain(r.sessions.iter().flat_map(|s| {
-                std::iter::once(s.id.as_str()).chain(s.panels.iter().flat_map(|p| {
-                    std::iter::once(p.id.as_str()).chain(p.speakers.iter().flat_map(|sp| {
-                        std::iter::once(sp.id.as_str())
-                            .chain(sp.items.iter().map(|i| i.id.as_str()))
-                    }))
-                }))
-            }))
-        });
-        media.chain(rooms)
+        let media = self.media.iter().map(|m| &m.id);
+        let rooms = self.rooms.iter().map(|r| &r.id);
+        let sessions = self.sessions().map(|s| &s.id);
+        let panels = self.panels().map(|p| &p.id);
+        let speakers = self.speakers().map(|s| &s.id);
+        let items = self.items().map(|i| &i.id);
+        media
+            .chain(rooms)
+            .chain(sessions)
+            .chain(panels)
+            .chain(speakers)
+            .chain(items)
+            .map(String::as_str)
+    }
+
+    pub fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.rooms.iter().flat_map(|r| &r.sessions)
+    }
+
+    pub fn panels(&self) -> impl Iterator<Item = &Panel> {
+        self.sessions().flat_map(|s| &s.panels)
+    }
+
+    pub fn speakers(&self) -> impl Iterator<Item = &Speaker> {
+        self.panels().flat_map(|p| &p.speakers)
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.speakers().flat_map(|s| &s.items)
     }
 
     pub fn media(&self, id: &str) -> Option<&Media> {
         self.media.iter().find(|m| m.id == id)
     }
 
+    /// Il media è usato da almeno un contributo?
+    pub fn is_used(&self, media: &str) -> bool {
+        self.items().any(|i| i.media == media)
+    }
+
+    /// Quanti media hanno questo esito di preflight.
+    pub fn count_status(&self, level: Level) -> usize {
+        self.media
+            .iter()
+            .filter(|m| m.preflight.status() == level)
+            .count()
+    }
+
     pub fn room_mut(&mut self, key: &str) -> Result<&mut Room> {
-        find(self.rooms.iter_mut(), key, "sala:")
+        find(self.rooms.iter_mut(), key, "sala:", |r| (&r.id, &r.name))
     }
 
     pub fn session_mut(&mut self, key: &str) -> Result<&mut Session> {
-        let all = self.rooms.iter_mut().flat_map(|r| &mut r.sessions);
-        find(all, key, "sessione:")
+        find(self.sessions_mut(), key, "sessione:", |s| (&s.id, &s.name))
     }
 
     pub fn panel_mut(&mut self, key: &str) -> Result<&mut Panel> {
-        let all = self
-            .rooms
-            .iter_mut()
-            .flat_map(|r| &mut r.sessions)
-            .flat_map(|s| &mut s.panels);
-        find(all, key, "panel:")
+        find(self.panels_mut(), key, "panel:", |p| (&p.id, &p.name))
     }
 
     pub fn speaker_mut(&mut self, key: &str) -> Result<&mut Speaker> {
-        let all = self
-            .rooms
-            .iter_mut()
-            .flat_map(|r| &mut r.sessions)
-            .flat_map(|s| &mut s.panels)
-            .flat_map(|p| &mut p.speakers);
-        find(all, key, "relatore:")
+        find(self.speakers_mut(), key, "relatore:", |s| (&s.id, &s.name))
+    }
+
+    fn sessions_mut(&mut self) -> impl Iterator<Item = &mut Session> {
+        self.rooms.iter_mut().flat_map(|r| &mut r.sessions)
+    }
+
+    fn panels_mut(&mut self) -> impl Iterator<Item = &mut Panel> {
+        self.sessions_mut().flat_map(|s| &mut s.panels)
+    }
+
+    fn speakers_mut(&mut self) -> impl Iterator<Item = &mut Speaker> {
+        self.panels_mut().flat_map(|p| &mut p.speakers)
+    }
+
+    pub fn add_room(&mut self, name: &str) -> Id {
+        let id = self.new_id();
+        self.rooms.push(Room {
+            id: id.clone(),
+            name: name.into(),
+            sessions: Vec::new(),
+        });
+        id
+    }
+
+    /// Aggiunge una sessione alla sala `room` (id o nome).
+    pub fn add_session(&mut self, room: &str, name: &str) -> Result<Id> {
+        let id = self.new_id();
+        self.room_mut(room)?.sessions.push(Session {
+            id: id.clone(),
+            name: name.into(),
+            panels: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn add_panel(
+        &mut self,
+        session: &str,
+        name: &str,
+        start: Option<TimeOfDay>,
+        moderator: Option<String>,
+    ) -> Result<Id> {
+        let id = self.new_id();
+        self.session_mut(session)?.panels.push(Panel {
+            id: id.clone(),
+            name: name.into(),
+            start,
+            moderator,
+            speakers: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn add_speaker(
+        &mut self,
+        panel: &str,
+        name: &str,
+        role: Option<String>,
+        organization: Option<String>,
+    ) -> Result<Id> {
+        let id = self.new_id();
+        self.panel_mut(panel)?.speakers.push(Speaker {
+            id: id.clone(),
+            name: name.into(),
+            role,
+            organization,
+            items: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    /// Aggiunge al relatore un contributo con le impostazioni di default; restituisce il
+    /// contributo per cambiarle.
+    pub fn add_item(&mut self, speaker: &str, media: Id) -> Result<&mut Item> {
+        let id = self.new_id();
+        let items = &mut self.speaker_mut(speaker)?.items;
+        items.push(Item {
+            id,
+            media,
+            in_ms: None,
+            out_ms: None,
+            looping: false,
+            volume: 1.0,
+            end_action: EndAction::Hold,
+        });
+        Ok(items.last_mut().expect("appena aggiunto"))
     }
 }
 
-/// Elementi con id e nome, cercabili dalla CLI.
-trait Named {
-    fn id(&self) -> &str;
-    fn name(&self) -> &str;
-}
-
-macro_rules! named {
-    ($($t:ty),*) => {$(
-        impl Named for $t {
-            fn id(&self) -> &str { &self.id }
-            fn name(&self) -> &str { &self.name }
-        }
-    )*};
-}
-named!(Room, Session, Panel, Speaker);
-
 /// Trova per id, o per nome (maiuscole indifferenti) se il nome è unico.
-fn find<'a, T: Named>(
+fn find<'a, T: 'a>(
     items: impl Iterator<Item = &'a mut T>,
     key: &str,
     what: &str,
+    id_name: impl Fn(&T) -> (&str, &str),
 ) -> Result<&'a mut T> {
     let mut items: Vec<_> = items.collect();
-    if let Some(i) = items.iter().position(|t| t.id() == key) {
+    if let Some(i) = items.iter().position(|t| id_name(t).0 == key) {
         return Ok(items.swap_remove(i));
     }
-    items.retain(|t| t.name().eq_ignore_ascii_case(key));
+    items.retain(|t| id_name(t).1.eq_ignore_ascii_case(key));
     match items.len() {
         1 => Ok(items.remove(0)),
         0 => bail!("{what} «{key}» non c'è"),
         _ => {
-            let ids: Vec<_> = items.iter().map(|t| t.id()).collect();
+            let ids: Vec<_> = items.iter().map(|t| id_name(t).0).collect();
             bail!(
                 "{what} «{key}» non è un nome unico, usa l'id ({})",
                 ids.join(", ")
@@ -330,38 +456,20 @@ pub fn thumb_path(dir: &Path, media_id: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Sala A/Mattina/Apertura/Mario Rossi con un contributo, e Sala B/mattina.
     fn sample() -> Project {
         let mut p = Project::new("Congresso", OutputFormat::default());
-        p.rooms.push(Room {
-            id: "r1".into(),
-            name: "Sala A".into(),
-            sessions: vec![Session {
-                id: "s1".into(),
-                name: "Mattina".into(),
-                panels: vec![Panel {
-                    id: "p1".into(),
-                    name: "Apertura".into(),
-                    start: Some("09:30".into()),
-                    moderator: None,
-                    speakers: vec![Speaker {
-                        id: "sp1".into(),
-                        name: "Mario Rossi".into(),
-                        role: Some("CEO".into()),
-                        organization: None,
-                        items: vec![Item::new("i1".into(), "m1".into())],
-                    }],
-                }],
-            }],
-        });
-        p.rooms.push(Room {
-            id: "r2".into(),
-            name: "Sala B".into(),
-            sessions: vec![Session {
-                id: "s2".into(),
-                name: "mattina".into(),
-                panels: vec![],
-            }],
-        });
+        p.add_room("Sala A");
+        let b = p.add_room("Sala B");
+        p.add_session("sala a", "Mattina").unwrap();
+        p.add_session(&b, "mattina").unwrap();
+        let first = p.rooms[0].sessions[0].id.clone();
+        let panel = p
+            .add_panel(&first, "Apertura", Some("09:30".parse().unwrap()), None)
+            .unwrap();
+        p.add_speaker(&panel, "Mario Rossi", Some("CEO".into()), None)
+            .unwrap();
+        p.add_item("Mario Rossi", "m1".into()).unwrap().volume = 0.5;
         p
     }
 
@@ -392,32 +500,54 @@ mod tests {
 
     #[test]
     fn json_essenziale() {
-        let item = Item::new("i1".into(), "m1".into());
+        let mut p = sample();
+        let item = p.add_item("Mario Rossi", "m1".into()).unwrap();
+        item.id = "i1".into();
         assert_eq!(
-            serde_json::to_string(&item).unwrap(),
+            serde_json::to_string(item).unwrap(),
             r#"{"id":"i1","media":"m1","volume":1.0,"end_action":"hold"}"#
+        );
+        let panel = &p.rooms[0].sessions[0].panels[0];
+        assert!(
+            serde_json::to_string(panel)
+                .unwrap()
+                .contains(r#""start":"09:30""#)
         );
     }
 
     #[test]
     fn cerca_per_id_o_nome() {
         let mut p = sample();
-        assert_eq!(p.room_mut("sala a").unwrap().id, "r1");
-        assert_eq!(p.room_mut("r2").unwrap().name, "Sala B");
-        assert_eq!(p.speaker_mut("Mario Rossi").unwrap().id, "sp1");
-        assert_eq!(p.panel_mut("p1").unwrap().name, "Apertura");
+        let a = p.rooms[0].id.clone();
+        assert_eq!(p.room_mut("sala a").unwrap().id, a);
+        assert_eq!(p.room_mut(&a).unwrap().name, "Sala A");
+        assert_eq!(p.speaker_mut("mario rossi").unwrap().items[0].volume, 0.5);
+        assert_eq!(p.panel_mut("Apertura").unwrap().speakers.len(), 1);
         let err = p.session_mut("Mattina").unwrap_err().to_string();
-        assert!(err.contains("s1") && err.contains("s2"), "{err}");
-        assert_eq!(p.session_mut("s2").unwrap().name, "mattina");
+        let ids: Vec<_> = p.sessions().map(|s| s.id.clone()).collect();
+        assert!(ids.iter().all(|id| err.contains(id.as_str())), "{err}");
         assert!(p.room_mut("Sala C").is_err());
+        assert!(p.add_session("Sala C", "Pomeriggio").is_err());
+        assert!(p.is_used("m1") && !p.is_used("m2"));
     }
 
     #[test]
     fn id_nuovi_e_unici() {
         let p = sample();
+        assert_eq!(p.ids().count(), 7);
         let a = p.new_id();
         assert_eq!(a.len(), 6);
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert_ne!(a, p.new_id());
+        assert!(!p.ids().any(|i| i == a));
+    }
+
+    #[test]
+    fn orari() {
+        let t: TimeOfDay = "09:30".parse().unwrap();
+        assert_eq!((t.hour, t.minute, t.to_string().as_str()), (9, 30, "09:30"));
+        for bad in ["9:30", "24:00", "12:60", "12", "ab:cd", "+1:30"] {
+            assert!(bad.parse::<TimeOfDay>().is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<TimeOfDay>(r#""9.30""#).is_err());
     }
 }

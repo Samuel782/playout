@@ -6,7 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use std::fmt;
+use std::str::FromStr;
+
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -92,6 +95,37 @@ impl Default for OutputFormat {
     }
 }
 
+/// Forma `1080p50` (16:9), come si scrive nella CLI.
+impl FromStr for OutputFormat {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        let (h, fps) = s
+            .split_once('p')
+            .context("formato atteso come <altezza>p<fps>, es. 1080p50")?;
+        let height: u32 = h.parse().context("altezza non valida")?;
+        let fps: u32 = fps.parse().context("fps non validi")?;
+        if height == 0 || !height.is_multiple_of(9) || !(1..=120).contains(&fps) {
+            bail!("formato non valido: {s}");
+        }
+        Ok(Self {
+            width: height / 9 * 16,
+            height,
+            fps,
+        })
+    }
+}
+
+/// `1080p50`, o `1440x1080p25` se non è 16:9.
+impl fmt::Display for OutputFormat {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.width * 9 != self.height * 16 {
+            write!(f, "{}x", self.width)?;
+        }
+        write!(f, "{}p{}", self.height, self.fps)
+    }
+}
+
 impl Config {
     /// Percorso del file di configurazione di default per l'utente corrente.
     pub fn default_path() -> Option<PathBuf> {
@@ -149,6 +183,22 @@ mod tests {
         assert_eq!(c.audio.device, "MOTU");
         assert_eq!(c.audio.channels, [3, 4]);
         assert!(c.audio.enabled);
+    }
+
+    #[test]
+    fn formato_testo() {
+        let f: OutputFormat = "2160p50".parse().unwrap();
+        assert_eq!((f.width, f.height, f.fps), (3840, 2160, 50));
+        assert_eq!(f.to_string(), "2160p50");
+        let f = OutputFormat {
+            width: 1440,
+            height: 1080,
+            fps: 25,
+        };
+        assert_eq!(f.to_string(), "1440x1080p25");
+        for bad in ["1080", "1000p50", "1080p0", "p50"] {
+            assert!(bad.parse::<OutputFormat>().is_err(), "{bad}");
+        }
     }
 
     #[test]

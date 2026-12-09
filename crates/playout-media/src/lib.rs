@@ -30,7 +30,7 @@ pub fn ingest(dir: &Path, project: &mut Project, source: &Path) -> Result<Id> {
         .with_context(|| format!("lettura di {}", source.display()))?
         .len();
     for m in &project.media {
-        if m.size == size && same_content(source, &project::media_path(dir, m))? {
+        if m.size == size && same_content(source, &project::media_path(dir, m), size) {
             return Ok(m.id.clone());
         }
     }
@@ -55,10 +55,12 @@ pub fn ingest(dir: &Path, project: &mut Project, source: &Path) -> Result<Id> {
     Ok(id)
 }
 
-/// Rilegge il media, rifà miniatura e preflight (es. dopo un cambio di formato).
+/// Rilegge il media e rifà miniatura e preflight.
 pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
     let path = project::media_path(dir, media);
     let thumb = project::thumb_path(dir, &media.id);
+    // Una miniatura vecchia non deve far credere che il file si decodifichi ancora.
+    let _ = std::fs::remove_file(&thumb);
     media.info = None;
     media.preflight = Preflight::default();
     let info = match probe(&path) {
@@ -69,12 +71,27 @@ pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
         }
     };
     media.preflight = preflight::check(&info, format);
-    if let Some(v) = &info.video
-        && let Err(e) = thumbnail(&path, &info, v, &thumb)
+    if info.video.is_some()
+        && let Err(e) = thumbnail(&path, &info, &thumb)
     {
         media.preflight.error(format!("non si decodifica: {e:#}"));
     }
     media.info = Some(info);
+}
+
+/// Riverifica tutta la libreria (es. dopo un cambio di formato). Un media già letto e
+/// decodificato, con il file uguale, ripassa solo le regole; gli altri si rileggono.
+pub fn recheck(dir: &Path, project: &mut Project) {
+    let format = project.format;
+    for m in &mut project.media {
+        let unchanged = std::fs::metadata(project::media_path(dir, m))
+            .is_ok_and(|f| f.len() == m.size)
+            && project::thumb_path(dir, &m.id).is_file();
+        match &m.info {
+            Some(info) if unchanged => m.preflight = preflight::check(info, &format),
+            _ => analyze(dir, m, &format),
+        }
+    }
 }
 
 /// Legge codec, dimensioni, frame rate, durata e audio.
@@ -133,8 +150,9 @@ fn describe(stream: &pbutils::DiscovererStreamInfo) -> Option<String> {
 }
 
 /// Miniatura JPEG larga [`THUMB_WIDTH`], presa al 10% della durata (le immagini intere).
-pub fn thumbnail(path: &Path, info: &MediaInfo, video: &VideoInfo, out: &Path) -> Result<()> {
+pub fn thumbnail(path: &Path, info: &MediaInfo, out: &Path) -> Result<()> {
     gst::init()?;
+    let video = info.video.as_ref().context("nessuna traccia video")?;
     let height = (THUMB_WIDTH * video.height / video.width.max(1)).max(2) & !1;
     let sink = gst::parse::bin_from_description(
         &format!(
@@ -152,7 +170,7 @@ pub fn thumbnail(path: &Path, info: &MediaInfo, video: &VideoInfo, out: &Path) -
     let result = (|| {
         playbin.set_state(gst::State::Paused)?;
         wait_preroll(&playbin)?;
-        if let Some(ms) = info.duration_ms.filter(|_| info.kind == MediaKind::Video) {
+        if let Some(ms) = info.duration_ms {
             playbin.seek_simple(
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                 gst::ClockTime::from_mseconds(ms / 10),
@@ -204,32 +222,25 @@ fn free_name(media_dir: &Path, source: &Path) -> Result<String> {
         .context("nessun nome libero")
 }
 
-/// Stessi byte? Si chiama solo con file della stessa dimensione.
-fn same_content(a: &Path, b: &Path) -> Result<bool> {
-    let (Ok(mut a), Ok(mut b)) = (File::open(a), File::open(b)) else {
-        return Ok(false);
+/// Stessi primi `size` byte? I due file hanno già la stessa dimensione.
+fn same_content(a: &Path, b: &Path, size: u64) -> bool {
+    const CHUNK: usize = 1 << 20;
+    let compare = || -> std::io::Result<bool> {
+        let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+        let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(CHUNK as u64) as usize;
+            a.read_exact(&mut ba[..n])?;
+            b.read_exact(&mut bb[..n])?;
+            if ba[..n] != bb[..n] {
+                return Ok(false);
+            }
+            left -= n as u64;
+        }
+        Ok(true)
     };
-    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
-    loop {
-        let n = read_full(&mut a, &mut ba)?;
-        if n != read_full(&mut b, &mut bb)? || ba[..n] != bb[..n] {
-            return Ok(false);
-        }
-        if n == 0 {
-            return Ok(true);
-        }
-    }
-}
-
-fn read_full(f: &mut File, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    Ok(n)
+    compare().unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -246,8 +257,17 @@ mod tests {
         std::fs::write(dir.join("clip-2.mp4"), "b").unwrap();
         assert_eq!(free_name(&dir, src).unwrap(), "clip-3.mp4");
         assert_eq!(free_name(&dir, Path::new("/x/LEGGIMI")).unwrap(), "LEGGIMI");
-        assert!(same_content(&dir.join("clip.mp4"), &dir.join("clip.mp4")).unwrap());
-        assert!(!same_content(&dir.join("clip.mp4"), &dir.join("clip-2.mp4")).unwrap());
+        assert!(same_content(
+            &dir.join("clip.mp4"),
+            &dir.join("clip.mp4"),
+            1
+        ));
+        assert!(!same_content(
+            &dir.join("clip.mp4"),
+            &dir.join("clip-2.mp4"),
+            1
+        ));
+        assert!(!same_content(&dir.join("clip.mp4"), &dir.join("manca"), 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

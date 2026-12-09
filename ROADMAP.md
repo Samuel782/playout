@@ -202,6 +202,10 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
     configurazione della macchina.
   - Il frame rate va bene se uno è multiplo dell'altro (25 su 50, 50 su 25); 29.97 su 50
     è un avviso. Le immagini non hanno regole di durata, frame rate o audio.
+  - `project preflight` rilegge e ridecodifica solo i file cambiati o senza miniatura; per
+    gli altri ripassa le regole (dopo un cambio di formato è istantaneo).
+  - Le operazioni sul progetto (aggiunte, ricerche per id o nome, media non usati, conteggi)
+    stanno in `playout-core`: la CLI e il server della Fase 4 usano le stesse.
   - Su macOS la copia usa `clonefile` (APFS): anche un 4K ProRes entra in meno di un secondo
     se sta sullo stesso disco.
 - *Aperti:* niente comandi per togliere o spostare elementi (arrivano con la UI); copia in
