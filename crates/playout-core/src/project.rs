@@ -288,6 +288,10 @@ impl Project {
         self.media.iter().find(|m| m.id == id)
     }
 
+    pub fn item(&self, id: &str) -> Option<&Item> {
+        self.items().find(|i| i.id == id)
+    }
+
     /// Il media è usato da almeno un contributo?
     pub fn is_used(&self, media: &str) -> bool {
         self.items().any(|i| i.media == media)

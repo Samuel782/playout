@@ -59,7 +59,7 @@ crates/
   playout-web/       # webview di sistema (wry) + cattura finestra, sezioni, pulizia, YouTube/Vimeo
   playout-gfx/       # renderer grafiche
   playout-obs/       # integrazione OBS
-  playout-server/    # API HTTP/WS, sessioni operatori, ruoli
+  playout-server/    # API HTTP/WS, stato condiviso; poi sessioni operatori e ruoli
 apps/
   playout-desktop/   # app Tauri (avvia il server in-process + UI)
   playout-cli/       # tool di test/headless (utile per lo sviluppo del motore)
@@ -209,12 +209,32 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
   - Su macOS la copia usa `clonefile` (APFS): anche un 4K ProRes entra in meno di un secondo
     se sta sullo stesso disco.
 - *Aperti:* niente comandi per togliere o spostare elementi (arrivano con la UI); copia in
-  parallelo e avanzamento con il server (Fase 4); `run` non legge ancora il progetto.
+  parallelo; `run` non legge il progetto (lo fa `serve`, Fase 4).
 
-### Fase 4 — Server di controllo
+### Fase 4 — Server di controllo *(fatta su Mac)*
 - `playout-server`: API WebSocket (comandi ed eventi) + HTTP (upload media, miniature).
 - Stato autoritativo, snapshot alla connessione, eventi incrementali.
 - ✅ *Fatto quando:* due client WS vedono lo stesso stato e la stessa riproduzione in tempo reale.
+- *Com'è fatto:* `playout-server` è una libreria (axum + tokio) che riceve un `Channel` già
+  aperto e il progetto; `playout serve` apre le uscite nel formato del progetto e fa girare
+  il server su un altro thread (su macOS la finestra resta sul main thread). Lo stato è
+  uno solo: progetto, revisione e riproduzione (contributo in onda e pronto, posizione,
+  pausa, nero). Ogni modifica salva `project.json` e manda il progetto intero a tutti
+  (pochi KB). La riproduzione si manda quando cambia, controllata 4 volte al secondo; i
+  livelli audio al massimo 10 volte al secondo. Un client che resta indietro riceve un
+  nuovo snapshot. Pagina di debug su `/` per provare dal browser.
+- *Da sapere:*
+  - I comandi girano su un thread a parte (il cue fa il preroll) e quelli del canale
+    passano uno alla volta: un take dato durante un cue aspetta il cue e manda in onda
+    quella clip.
+  - L'upload scrive il file a pezzi in `media/.upload-*.part`, poi lo sposta in `media/`
+    (stessi controlli di `add contributo`, compresi i doppioni). Lettura e miniatura
+    avvengono fuori dal lock: intanto gli altri comandi vanno avanti. Un ingest alla volta.
+  - Si ascolta su `127.0.0.1:<server_port>` (7480); `--lan` apre alla rete. Niente
+    autenticazione fino alla Fase 10.
+- *Aperti:* in/out e loop del contributo (il motore non li ha ancora); tipi TypeScript
+  generati (Fase 5); togliere o spostare elementi; avanzamento dell'upload; prova su
+  Windows.
 
 ### Fase 5 — UI operatore
 - App Tauri: rundown ad albero (sessione → panel → relatore → contributi), drag & drop dei

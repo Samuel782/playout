@@ -76,3 +76,28 @@ Sale, sessioni, panel e relatori si indicano per nome o per id (quello fra `[ ]`
 `add contributo` copia il file nel progetto (una volta sola anche se usato più volte), legge
 le info, fa la miniatura decodificando un frame e controlla il file rispetto al formato
 d'uscita: risoluzione, proporzioni, frame rate, VFR, interlacciato, audio assente o mono.
+
+## Server di controllo
+
+`playout serve` apre le uscite della sala (come `run`, nel formato del progetto) e un server
+che tiene lo stato: tutti i client collegati vedono lo stesso progetto e la stessa
+riproduzione.
+
+```bash
+playout serve -p evento.playout [--windowed | --no-window] [--ndi] [--port 7480] [--lan]
+```
+
+- `http://127.0.0.1:7480/`: pagina di debug con l'albero, cue/take/pausa/nero/stop, la
+  posizione, il VU e l'upload dei file. Aprila in due schede: vedi la stessa cosa.
+- `ws://…/ws`: WebSocket. Alla connessione arriva `snapshot`; poi `project` a ogni modifica,
+  `playback` (4 volte al secondo mentre va), `ended`, `clip_error`, `levels`. I comandi sono
+  `{"id": 1, "cmd": "cue", "item": "<id>"}` (anche `take`, `pause`, `resume`, `seek` con `ms`,
+  `black`, `stop`, `volume`, `add_room`, `add_session`, `add_panel`, `add_speaker`,
+  `add_item`) e tornano con una `reply`. Formato completo in
+  `crates/playout-server/src/protocol.rs`.
+- `POST /media?name=clip.mp4` con il file come corpo: lo aggiunge alla libreria.
+- `GET /thumbs/<id>.jpg`: miniatura di un media.
+
+Di default ascolta solo su questo computer; `--lan` lo apre alla rete locale (per ora senza
+password: la Fase 10 aggiunge i ruoli). La porta di default è `server_port` della
+configurazione.

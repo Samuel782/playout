@@ -26,6 +26,35 @@ const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(15);
 /// Se lo stesso file c'è già, restituisce quello senza copiarlo di nuovo.
 pub fn ingest(dir: &Path, project: &mut Project, source: &Path) -> Result<Id> {
     let source = &std::path::absolute(source)?;
+    let label = source.display().to_string();
+    add(dir, project, source, source, label, |from, to| {
+        std::fs::copy(from, to)
+            .map(drop)
+            .with_context(|| format!("copia di {}", from.display()))
+    })
+}
+
+/// Come [`ingest`], per un file già caricato in `tmp` (sullo stesso disco del progetto, es.
+/// un upload): lo sposta in `media/` con il nome `name`. `tmp` sparisce in ogni caso.
+pub fn ingest_upload(dir: &Path, project: &mut Project, tmp: &Path, name: &str) -> Result<Id> {
+    let label = format!("upload: {name}");
+    let result = add(dir, project, tmp, Path::new(name), label, |from, to| {
+        std::fs::rename(from, to).context("spostamento dell'upload")
+    });
+    let _ = std::fs::remove_file(tmp);
+    result
+}
+
+/// Mette `source` in `media/` con un nome libero preso da `name` (con `place`: copia o
+/// sposta), lo analizza e lo aggiunge alla libreria. Se c'è già, restituisce quello.
+fn add(
+    dir: &Path,
+    project: &mut Project,
+    source: &Path,
+    name: &Path,
+    label: String,
+    place: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<Id> {
     let size = std::fs::metadata(source)
         .with_context(|| format!("lettura di {}", source.display()))?
         .len();
@@ -34,17 +63,17 @@ pub fn ingest(dir: &Path, project: &mut Project, source: &Path) -> Result<Id> {
             return Ok(m.id.clone());
         }
     }
-    let file = free_name(&dir.join(MEDIA_DIR), source)?;
+    let file = free_name(&dir.join(MEDIA_DIR), name)?;
     let dest = dir.join(MEDIA_DIR).join(&file);
-    // Copia su un nome provvisorio: un file a metà non sembra mai un media buono.
+    // Prima su un nome provvisorio: un file a metà non sembra mai un media buono.
     let part = dest.with_extension("part");
-    std::fs::copy(source, &part).with_context(|| format!("copia di {}", source.display()))?;
+    place(source, &part)?;
     std::fs::rename(&part, &dest)?;
 
     let mut media = Media {
         id: project.new_id(),
         file,
-        source: source.display().to_string(),
+        source: label,
         size,
         info: None,
         preflight: Preflight::default(),
@@ -205,7 +234,7 @@ fn wait_preroll(pipeline: &gst::Element) -> Result<()> {
     }
 }
 
-/// Nome libero in `media_dir`: quello originale, o con `-2`, `-3`… prima dell'estensione.
+/// Nome libero in `media_dir` per il file `source`: quello originale, o con `-2`, `-3`… prima dell'estensione.
 fn free_name(media_dir: &Path, source: &Path) -> Result<String> {
     let name = source.file_name().context("il percorso non è un file")?;
     let stem = source.file_stem().unwrap_or(name).to_string_lossy();

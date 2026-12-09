@@ -13,6 +13,7 @@ playout-core = { path = "crates/playout-core" }
 playout-engine = { path = "crates/playout-engine" }
 playout-web = { path = "crates/playout-web" }
 playout-media = { path = "crates/playout-media" }
+playout-server = { path = "crates/playout-server" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -28,6 +29,10 @@ gstreamer-pbutils = "0.25"
 wry = "0.58"
 tao = "0.38"
 raw-window-handle = "0.6"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "net", "signal", "time"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.30"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

@@ -1,5 +1,6 @@
 mod project;
 mod run;
+mod serve;
 
 use std::path::PathBuf;
 
@@ -43,6 +44,8 @@ enum Command {
     Run(run::RunArgs),
     /// Progetto dell'evento: sale, sessioni, panel, relatori, contributi e preflight.
     Project(project::ProjectArgs),
+    /// Apre le uscite e il server di controllo sul progetto (WebSocket + HTTP).
+    Serve(serve::ServeArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -69,6 +72,7 @@ fn main() -> anyhow::Result<()> {
         } => run::bench(format.unwrap_or(config.output), &outputs, &config, &files),
         Command::Run(args) => run::run(args, &config),
         Command::Project(args) => project::run(args, &config),
+        Command::Serve(args) => serve::serve(args, &config),
     }
 }
 

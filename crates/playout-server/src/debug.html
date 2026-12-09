@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Playout — debug</title>
+<style>
+  :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+  body { margin: 0; display: grid; grid-template-columns: 1fr 340px; height: 100vh; }
+  main { overflow: auto; padding: 12px 16px; }
+  aside { border-left: 1px solid #8884; padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+  h1 { font-size: 16px; margin: 0 0 8px; }
+  ul { list-style: none; margin: 0; padding-left: 16px; }
+  li { margin: 2px 0; }
+  .room > b, .session > b { display: inline-block; margin-top: 6px; }
+  .muted { opacity: .6; }
+  .item { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; }
+  .item img { width: 64px; height: 36px; object-fit: cover; background: #0003; border-radius: 3px; }
+  .item.cued { outline: 2px solid #2a8; }
+  .item.on-air { background: #d2222240; outline: 2px solid #d22; }
+  button { font: inherit; padding: 3px 8px; cursor: pointer; }
+  .add { font-size: 12px; padding: 0 6px; opacity: .7; }
+  #transport { display: flex; flex-wrap: wrap; gap: 6px; }
+  #transport button { flex: 1 0 28%; padding: 8px; font-weight: 600; }
+  #take { background: #d22; color: white; border: 0; }
+  #bar { height: 8px; background: #8883; border-radius: 4px; overflow: hidden; }
+  #bar div { height: 100%; background: #d22; width: 0; }
+  #vu { display: flex; flex-direction: column; gap: 3px; }
+  #vu div { height: 6px; background: linear-gradient(90deg, #2a8 70%, #ea2 85%, #d22); border-radius: 3px; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; flex: 1; overflow: auto; min-height: 120px; }
+  #conn { font-weight: 600; }
+  .ok { color: #2a8; } .warning { color: #ea2; } .error { color: #d22; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Playout</h1>
+  <div class="muted" id="meta"></div>
+  <div id="tree"></div>
+  <h1 style="margin-top:16px">Libreria</h1>
+  <div id="library"></div>
+  <p>
+    <input type="file" id="file" multiple>
+    <span class="muted">→ in libreria</span>
+  </p>
+</main>
+<aside>
+  <div>Connessione: <span id="conn">…</span></div>
+  <div><b>In onda:</b> <span id="onair">—</span><br><b>Pronto:</b> <span id="cued">—</span></div>
+  <div id="bar"><div></div></div>
+  <div id="time" class="muted">—</div>
+  <div id="transport">
+    <button id="take">TAKE</button>
+    <button data-cmd="pause">Pausa</button>
+    <button data-cmd="resume">Riprendi</button>
+    <button data-cmd="black">Nero</button>
+    <button data-cmd="stop">Stop</button>
+    <button id="vol">Volume…</button>
+  </div>
+  <div id="vu"></div>
+  <div id="log"></div>
+</aside>
+<script>
+// Pagina di prova del server: mostra lo stato che arriva dal WebSocket e manda comandi.
+// Non è la UI operatore (quella arriva con la Fase 5).
+let project = null, playback = {}, ws, nextId = 1;
+const $ = (id) => document.getElementById(id);
+const symbol = { ok: "✓", warning: "⚠", error: "✗" };
+
+function log(text, cls) {
+  const line = document.createElement("div");
+  line.textContent = new Date().toLocaleTimeString() + "  " + text;
+  if (cls) line.className = cls;
+  $("log").prepend(line);
+}
+
+function send(cmd, args = {}) {
+  const msg = { id: nextId++, cmd, ...args };
+  ws.send(JSON.stringify(msg));
+}
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => { $("conn").textContent = "collegato"; $("conn").className = "ok"; };
+  ws.onclose = () => {
+    $("conn").textContent = "scollegato, riprovo…"; $("conn").className = "error";
+    setTimeout(connect, 1000);
+  };
+  ws.onmessage = (e) => handle(JSON.parse(e.data));
+}
+
+function handle(m) {
+  switch (m.type) {
+    case "snapshot": project = m.project; playback = m.playback; render(); log(`snapshot rev ${m.rev}`); break;
+    case "project": project = m.project; render(); log(`progetto rev ${m.rev}`); break;
+    case "playback": playback = m; renderPlayback(); break;
+    case "ended": log(`finito: ${label(m.item)}`); break;
+    case "clip_error": log(`errore su ${label(m.item)}: ${m.message}`, "error"); break;
+    case "levels": renderLevels(m); break;
+    case "reply": if (!m.ok) { log(`comando ${m.id}: ${m.error}`, "error"); } break;
+  }
+}
+
+function items() {
+  return project.rooms.flatMap(r => r.sessions.flatMap(s => s.panels.flatMap(p => p.speakers.flatMap(sp => sp.items))));
+}
+function media(id) { return project.media.find(m => m.id === id); }
+function status(m) {
+  const levels = (m?.preflight ?? []).map(i => i.level);
+  return levels.includes("error") ? "error" : levels.includes("warning") ? "warning" : "ok";
+}
+function label(itemId) {
+  const it = project && items().find(i => i.id === itemId);
+  return it ? (media(it.media)?.file ?? it.media) : (itemId ?? "—");
+}
+
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e[k] = v; else e.setAttribute(k, v);
+  }
+  e.append(...children.filter(c => c != null));
+  return e;
+}
+
+function addButton(text, fn) {
+  return el("button", { class: "add", onclick: fn }, text);
+}
+function ask(question, cmd, args) {
+  const name = prompt(question);
+  if (name) send(cmd, { ...args, name });
+}
+
+function render() {
+  $("title").textContent = project.name;
+  $("meta").textContent = `${project.media.length} media`;
+  const tree = el("ul", {}, ...project.rooms.map(room =>
+    el("li", { class: "room" }, el("b", {}, "Sala " + room.name + " "),
+      addButton("+ sessione", () => ask("Nome della sessione", "add_session", { room: room.id })),
+      el("ul", {}, ...room.sessions.map(session =>
+        el("li", { class: "session" }, el("b", {}, session.name + " "),
+          addButton("+ panel", () => ask("Nome del panel", "add_panel", { session: session.id })),
+          el("ul", {}, ...session.panels.map(panel =>
+            el("li", {}, (panel.start ? panel.start + "  " : "") + panel.name + " ",
+              addButton("+ relatore", () => ask("Nome del relatore", "add_speaker", { panel: panel.id })),
+              el("ul", {}, ...panel.speakers.map(sp =>
+                el("li", {}, sp.name, el("span", { class: "muted" }, [sp.role, sp.organization].filter(Boolean).map(s => " · " + s).join("")), " ",
+                  addButton("+ contributo", () => addItem(sp.id)),
+                  el("ul", {}, ...sp.items.map(renderItem))))))))))))),
+  );
+  tree.append(el("li", {}, addButton("+ sala", () => ask("Nome della sala", "add_room"))));
+  $("tree").replaceChildren(tree);
+  $("library").replaceChildren(el("ul", {}, ...project.media.map(m =>
+    el("li", {}, el("span", { class: status(m) }, symbol[status(m)] + " "), m.file,
+      el("span", { class: "muted" }, "  " + m.id + "  " + (m.preflight ?? []).map(i => i.message).join("; "))))));
+  renderPlayback();
+}
+
+function renderItem(it) {
+  const m = media(it.media);
+  const row = el("li", { class: "item", "data-item": it.id },
+    m?.info?.video ? el("img", { src: `/thumbs/${m.id}.jpg`, alt: "" }) : null,
+    el("span", { class: status(m) }, symbol[status(m)]),
+    el("span", {}, m?.file ?? it.media),
+    el("button", { onclick: () => send("cue", { item: it.id }) }, "Cue"));
+  return row;
+}
+
+function addItem(speaker) {
+  const list = project.media.map(m => `${m.id}  ${m.file}`).join("\n");
+  const id = prompt("Id del media:\n" + list);
+  if (id) send("add_item", { speaker, media: id.trim().split(/\s+/)[0] });
+}
+
+const time = (ms) => ms == null ? "—" : `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+
+function renderPlayback() {
+  if (!project) return;
+  $("onair").textContent = playback.on_air ? label(playback.on_air) : "—";
+  $("cued").textContent = playback.cued ? label(playback.cued) : "—";
+  const pos = playback.position_ms, dur = playback.duration_ms;
+  $("time").textContent = `${time(pos)} / ${time(dur)}  ·  rimane ${dur != null && pos != null ? time(dur - pos) : "—"}`
+    + (playback.paused ? "  · pausa" : "") + (playback.black ? "  · NERO" : "");
+  $("bar").firstElementChild.style.width = dur ? `${100 * pos / dur}%` : "0";
+  document.querySelectorAll(".item").forEach(e => {
+    e.classList.toggle("on-air", e.dataset.item === playback.on_air);
+    e.classList.toggle("cued", e.dataset.item === playback.cued);
+  });
+}
+
+function renderLevels(m) {
+  const bars = m.peak.map(db => { const d = document.createElement("div"); d.style.width = `${Math.max(0, 100 + db * 100 / 60)}%`; return d; });
+  $("vu").replaceChildren(...bars);
+}
+
+$("take").onclick = () => send("take");
+document.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => send(b.dataset.cmd));
+$("vol").onclick = () => { const v = prompt("Volume della clip in onda (0–4)", "1"); if (v) send("volume", { volume: Number(v) }); };
+$("file").onchange = async (e) => {
+  for (const file of e.target.files) {
+    log(`upload ${file.name}…`);
+    const r = await fetch(`/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file });
+    log(r.ok ? `upload ${file.name}: ok` : `upload ${file.name}: ${await r.text()}`, r.ok ? "" : "error");
+  }
+  e.target.value = "";
+};
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.code === "Space") { e.preventDefault(); send("take"); }
+});
+connect();
+</script>
+</body>
+</html>

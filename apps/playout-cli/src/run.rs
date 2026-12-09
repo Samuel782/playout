@@ -4,6 +4,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -16,11 +17,25 @@ use playout_engine::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tao::dpi::LogicalSize;
 use tao::event::{Event as WinEvent, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
 use tao::window::{Fullscreen, Window, WindowBuilder};
 
 #[derive(clap::Args)]
 pub struct RunArgs {
+    #[command(flatten)]
+    window: WindowArgs,
+    /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
+    #[arg(long)]
+    format: Option<OutputFormat>,
+    #[command(flatten)]
+    outputs: OutputArgs,
+    /// Clip da preparare subito.
+    file: Option<PathBuf>,
+}
+
+/// Finestra di uscita.
+#[derive(clap::Args)]
+pub struct WindowArgs {
     /// Schermo di uscita (numero da `playout screens`); default lo schermo principale.
     #[arg(long)]
     screen: Option<usize>,
@@ -30,13 +45,6 @@ pub struct RunArgs {
     /// Nessuna finestra: solo le altre uscite (NDI, scheda audio).
     #[arg(long, conflicts_with = "windowed")]
     no_window: bool,
-    /// Formato di uscita, es. 1080p50 o 2160p50 (default dalla configurazione).
-    #[arg(long)]
-    format: Option<OutputFormat>,
-    #[command(flatten)]
-    outputs: OutputArgs,
-    /// Clip da preparare subito.
-    file: Option<PathBuf>,
 }
 
 /// Uscite NDI e audio: i flag vincono sulla configurazione.
@@ -172,7 +180,7 @@ pub fn bench(
     Ok(())
 }
 
-fn bench_one(ch: &Channel, events: &std::sync::mpsc::Receiver<Event>, file: &Path) -> Result<()> {
+fn bench_one(ch: &Channel, events: &Receiver<Event>, file: &Path) -> Result<()> {
     while events.try_recv().is_ok() {}
     ch.cue(file, EndAction::Hold)?;
     // `cue` manda l'evento Cued, con la durata, prima di tornare.
@@ -215,35 +223,92 @@ fn file_name(p: &Path) -> String {
     )
 }
 
-pub fn run(args: RunArgs, config: &Config) -> Result<()> {
+/// Uscita aperta: canale avviato, con la sua finestra (se c'è) e il loop degli eventi.
+pub struct Program {
+    pub event_loop: EventLoop<()>,
+    window: Option<Window>,
+    pub channel: Channel,
+    /// Nomi delle uscite, es. "finestra, NDI Playout".
+    pub labels: String,
+}
+
+/// Apre la finestra (se chiesta) e le uscite, e avvia il canale in nero. Restituisce anche
+/// gli eventi del canale.
+pub fn open(
+    window: &WindowArgs,
+    outputs: &OutputArgs,
+    format: OutputFormat,
+    config: &Config,
+) -> Result<(Program, Receiver<Event>)> {
     // L'evento utente `()` chiede l'uscita dal loop.
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
-    let window = if args.no_window {
+    let win = if window.no_window {
         None
     } else {
-        Some(build_window(&event_loop, &args)?)
+        Some(build_window(&event_loop, window)?)
     };
-
-    let format = args.format.unwrap_or(config.output);
     let mut targets: Vec<Box<dyn OutputTarget>> = Vec::new();
-    if window.is_some() {
+    if win.is_some() {
         targets.push(Box::new(VideoWindow));
     }
-    targets.extend(args.outputs.targets(config, true));
+    targets.extend(outputs.targets(config, true));
     if targets.is_empty() {
         bail!("nessuna uscita: togli --no-window o aggiungi --ndi / --audio-device");
     }
     let labels: Vec<String> = targets.iter().map(|t| t.label()).collect();
     let (channel, events) = Channel::new(format, targets)?;
-    if let Some(window) = &window {
+    if let Some(w) = &win {
         // SAFETY: la finestra vive fino alla fine del loop, e il canale viene chiuso prima.
-        unsafe { channel.set_window_handle(native_handle(window)?)? };
+        unsafe { channel.set_window_handle(native_handle(w)?)? };
     }
     channel.start()?;
+    let program = Program {
+        event_loop,
+        window: win,
+        channel,
+        labels: labels.join(", "),
+    };
+    Ok((program, events))
+}
 
+impl Program {
+    /// Gira il loop della finestra finché arriva l'evento utente `()` o si chiude la
+    /// finestra. `before_exit` si chiama prima di chiudere il canale.
+    pub fn run_loop(self, mut before_exit: impl FnMut() + 'static) -> ! {
+        let Self {
+            event_loop,
+            window,
+            channel,
+            ..
+        } = self;
+        let mut channel = Some(channel);
+        event_loop.run(move |event, _, flow| {
+            *flow = ControlFlow::Wait;
+            let quit = matches!(
+                event,
+                WinEvent::UserEvent(())
+                    | WinEvent::WindowEvent {
+                        event: WindowEvent::CloseRequested,
+                        ..
+                    }
+            );
+            if quit && channel.is_some() {
+                before_exit();
+                // Prima il canale (usa la finestra), poi la finestra.
+                channel.take();
+                let _ = &window;
+                *flow = ControlFlow::Exit;
+            }
+        })
+    }
+}
+
+pub fn run(args: RunArgs, config: &Config) -> Result<()> {
+    let format = args.format.unwrap_or(config.output);
+    let (program, events) = open(&args.window, &args.outputs, format, config)?;
     println!(
         "Uscita {format} → {}. Scrivi `help` per i comandi.",
-        labels.join(", ")
+        program.labels
     );
 
     let vu = Arc::new(AtomicBool::new(false));
@@ -258,8 +323,8 @@ pub fn run(args: RunArgs, config: &Config) -> Result<()> {
         }
     });
 
-    let proxy = event_loop.create_proxy();
-    let input = channel.clone();
+    let proxy = program.event_loop.create_proxy();
+    let input = program.channel.clone();
     let first = args.file;
     std::thread::spawn(move || {
         // Il primo cue qui e non sul main thread: il preroll non deve bloccare la finestra.
@@ -279,27 +344,10 @@ pub fn run(args: RunArgs, config: &Config) -> Result<()> {
         let _ = proxy.send_event(());
     });
 
-    let mut channel = Some(channel);
-    event_loop.run(move |event, _, flow| {
-        *flow = ControlFlow::Wait;
-        let quit = matches!(
-            event,
-            WinEvent::UserEvent(())
-                | WinEvent::WindowEvent {
-                    event: WindowEvent::CloseRequested,
-                    ..
-                }
-        );
-        if quit {
-            // Prima il canale (usa la finestra), poi la finestra.
-            channel.take();
-            let _ = &window;
-            *flow = ControlFlow::Exit;
-        }
-    });
+    program.run_loop(|| {})
 }
 
-fn build_window(target: &EventLoopWindowTarget<()>, args: &RunArgs) -> Result<Window> {
+fn build_window(target: &EventLoopWindowTarget<()>, args: &WindowArgs) -> Result<Window> {
     let monitor = match args.screen {
         Some(i) => Some(
             target
