@@ -88,9 +88,10 @@ Evento
   richiede ~250 Mbit/s, quindi rete a 1 GbE dedicata o superiore.
 - **Audio fisico**: sink GStreamer (`osxaudiosink` / `wasapi2sink`), con device e canali
   configurabili. Lo stesso mixer alimenta l'NDI.
-- **Slide**: rendering PDF nativo con `pdfium-render`. PPTX e Keynote vengono convertiti in
-  PDF (LibreOffice headless, Keynote via AppleScript su Mac, PowerPoint via COM su Windows)
-  e serve una revisione obbligatoria prima di andare in onda.
+- **Slide**: rendering PDF con `hayro`, tutto in Rust (niente librerie da distribuire; se la
+  resa di un deck vero non bastasse, l'alternativa è `pdfium-render`). PPTX e Keynote (Fase 14) vengono
+  convertiti in PDF (LibreOffice headless, Keynote via AppleScript su Mac, PowerPoint via COM
+  su Windows) e serve una revisione obbligatoria prima di andare in onda.
 - **Pagine web**: le **webview di sistema** già usate da Tauri (WKWebView su macOS, WebView2 su
   Windows), aperte tramite `wry` in una finestra dedicata, senza bordi, alla risoluzione
   d'uscita. I frame vengono catturati con le API di sistema (**ScreenCaptureKit** su macOS,
@@ -254,12 +255,38 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
 - *Aperti:* prova su Windows dell'app; pacchetto firmato; nomi degli schermi su macOS
   (Tauri dà un numero); anteprima del preview (ora è la miniatura).
 
-### Fase 6 — Slide
+### Fase 6 — Slide (PDF)
 - PDF → render alla risoluzione di uscita (anche 4K), cache delle pagine, avanti/indietro
   istantaneo.
-- Conversione PPTX/Keynote → PDF e schermata di revisione.
-- Video dentro i deck: estratti come contributi collegati.
+- Solo PDF: PPTX e Keynote arrivano per ultimi (Fase 14). Nel frattempo si esporta il deck
+  in PDF a mano.
 - ✅ *Fatto quando:* un deck di 80 slide scorre senza ritardi in 4K.
+
+**Stato: passo 1 di 2 fatto** (disegno, motore, CLI). Manca il passo 2: comandi del server e
+UI (avanti/indietro, griglia delle miniature, inspector).
+- *Com'è fatto:* `playout-media` apre il PDF e disegna una pagina alla volta in RGBA; il
+  motore riceve solo frame (trait `Slides` in `playout-core`). Il player di un deck è
+  `appsrc → imagefreeze → intersink`: cue, take, nero e hold sono quelli delle immagini. Un
+  thread del deck disegna l'ultima pagina chiesta e prepara le vicine (2 indietro, 3
+  avanti). All'import si disegnano in piccolo tutte le pagine, per gli avvisi del
+  preflight (font non incorporati, immagini illeggibili).
+- *Da sapere:* le slide non hanno pausa, seek, in/out, loop né volume. Una pagina che non si
+  disegna lascia in onda quella di prima. In nero si può cambiare pagina.
+- *Misure su Mac M2 (13/12/2026, `playout bench deck.pdf`, uscita 2160p50, 0 frame
+  scartati):* avanti, indietro e pressioni ogni 100 ms in ~100–115 ms (massimo 170), cioè la
+  latenza dell'uscita. Salto a una pagina lontana: 150 ms (massimo 170) con 80 foto 4K, 230
+  ms (massimo 460) con 80 slide Keynote con riflessi e ombre. Memoria del processo: ~0,5 GB
+  con le foto; con le slide Keynote ~1,5 GB (massimo 2,1), per il disegno di pagine pesanti.
+  Il disegno da solo, su 80 foto diverse, resta fermo a ~200 MB: non c'è una cache che
+  cresce con il deck.
+- *Da sapere (memoria):* il deck in onda e quello pronto hanno ognuno il suo thread e le sue
+  pagine.
+- *Aperti:* prova con deck esportati da PowerPoint, Canva e Google Slides; Windows; la
+  memoria si può ridurre. **Ritardo fra comando e uscita da risolvere:** ~100 ms al cambio
+  di slide, visibile a occhio. Non è il disegno (la pagina vicina è già pronta) ma la
+  latenza della pipeline di uscita, la stessa di video e audio (~150 ms misurati in Fase 2):
+  va misurata pezzo per pezzo e ridotta senza introdurre scatti, al più tardi con il clicker
+  (Fase 8).
 
 ### Fase 7 — Pagine web e YouTube
 - `playout-web`: webview di sistema in una finestra dedicata alla risoluzione d'uscita
@@ -298,6 +325,8 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
      al server (scelta consigliata, nessun permesso di sistema);
   2. sulla macchina di playout, con un listener globale dei tasti (Accessibilità su macOS),
      attivabile solo quando il contributo corrente è un deck.
+- **Ritardo comando → uscita:** con il clicker il relatore lo sente, va ridotto (vedi gli
+  aperti della Fase 6).
 - Regole: il clicker comanda solo le slide del relatore in onda, e la regia lo può bloccare.
 - **Monitor di confidenza**: pagina web/uscita dedicata con slide corrente e successiva,
   timer dell'intervento (con soglie colore), orologio, note e messaggi dalla regia.
@@ -334,6 +363,11 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
 - Installer firmati (macOS notarizzato, Windows MSI) con verifica delle dipendenze
   (GStreamer, NDI runtime).
 - Manuale operatore.
+
+### Fase 14 — PPTX e Keynote *(per ultima)*
+- Conversione PPTX/Keynote → PDF e schermata di revisione.
+- Video dentro i deck: estratti come contributi collegati.
+- ✅ *Fatto quando:* un PPTX e un Keynote con video vanno in onda dopo la revisione.
 
 ## Rischi noti
 

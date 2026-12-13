@@ -12,6 +12,8 @@ use crate::config::OutputFormat;
 pub enum MediaKind {
     Video,
     Image,
+    /// Deck di slide. In [`MediaInfo::video`] c'è la misura della prima pagina, in punti.
+    Pdf,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -23,6 +25,10 @@ pub struct MediaInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<u32>")]
     pub duration_ms: Option<u64>,
+    /// Pagine di un deck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pages: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +139,9 @@ pub fn check(info: &MediaInfo, format: &OutputFormat) -> Preflight {
         p.error("dimensioni del video sconosciute");
         return p;
     }
-    if v.width < format.width || v.height < format.height {
+    let pdf = info.kind == MediaKind::Pdf;
+    // Un PDF è vettoriale: si disegna alla risoluzione che serve.
+    if !pdf && (v.width < format.width || v.height < format.height) {
         p.warn(format!(
             "{}x{} sotto l'uscita {}x{}: verrà ingrandito",
             v.width, v.height, format.width, format.height
@@ -144,7 +152,10 @@ pub fn check(info: &MediaInfo, format: &OutputFormat) -> Preflight {
     if (w * oh).abs_diff(h * ow) * 100 > h * ow {
         p.warn("proporzioni diverse dall'uscita: bande nere");
     }
-    if info.kind == MediaKind::Image {
+    if pdf && info.pages.unwrap_or(0) == 0 {
+        p.error("nessuna pagina");
+    }
+    if pdf || info.kind == MediaKind::Image {
         return p;
     }
     if !info.duration_ms.is_some_and(|d| d > 0) {
@@ -185,6 +196,7 @@ mod tests {
             kind: MediaKind::Video,
             container: None,
             duration_ms: Some(8000),
+            pages: None,
             video: Some(VideoInfo {
                 codec: "H.264".into(),
                 width: w,
@@ -264,6 +276,20 @@ mod tests {
         let m = messages(&check(&i, &HD50));
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(m[0].contains("bande"));
+    }
+
+    #[test]
+    fn pdf_solo_proporzioni_e_pagine() {
+        let mut i = video(960, 540, 0, 1);
+        i.kind = MediaKind::Pdf;
+        i.duration_ms = None;
+        i.audio = None;
+        i.pages = Some(3);
+        assert_eq!(check(&i, &HD50), Preflight::default());
+        i.video.as_mut().unwrap().width = 720;
+        assert!(messages(&check(&i, &HD50))[0].contains("bande"));
+        i.pages = Some(0);
+        assert_eq!(check(&i, &HD50).status(), Level::Error);
     }
 
     #[test]

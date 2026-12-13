@@ -5,6 +5,7 @@ pub mod config;
 pub mod logging;
 pub mod preflight;
 pub mod project;
+pub mod slides;
 
 pub use config::Config;
 pub use project::{EndAction, Project};

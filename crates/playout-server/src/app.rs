@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Utf8Bytes;
 use playout_core::Project;
+use playout_core::preflight::MediaKind;
 use playout_core::project::{self, Id};
 use playout_engine::{Channel, ClipOptions, Event};
+use playout_media::pdf::PdfDeck;
 use tokio::sync::broadcast;
 
 use crate::Preview;
@@ -256,7 +258,7 @@ impl App {
     }
 
     fn cue(&self, item: &str) -> Result<()> {
-        let (path, options) = {
+        let (path, options, slides) = {
             let st = self.state();
             let p = &st.project;
             let it = p
@@ -272,9 +274,18 @@ impl App {
                 end: it.out_ms.map(Duration::from_millis),
                 looping: it.looping,
             };
-            (project::media_path(&self.dir, media), options)
+            let slides = media
+                .info
+                .as_ref()
+                .is_some_and(|i| i.kind == MediaKind::Pdf);
+            (project::media_path(&self.dir, media), options, slides)
         };
-        self.channel.cue(&path, options)?;
+        if slides {
+            let deck = PdfDeck::open(&path)?;
+            self.channel.cue_deck(&path, Box::new(deck))?;
+        } else {
+            self.channel.cue(&path, options)?;
+        }
         self.state().playback.cued = Some(item.into());
         Ok(())
     }
@@ -391,6 +402,14 @@ fn forward(app: &Weak<App>, events: Receiver<Event>) {
                 } else {
                     None
                 };
+                app.publish(&Msg::ClipError {
+                    item: item.as_deref(),
+                    message: &message,
+                });
+            }
+            Event::PageError { page, message, .. } => {
+                let item = app.state().playback.on_air.clone();
+                let message = format!("pagina {} non si disegna: {message}", page + 1);
                 app.publish(&Msg::ClipError {
                     item: item.as_deref(),
                     message: &message,

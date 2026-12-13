@@ -9,12 +9,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use gst::prelude::*;
 use gstreamer as gst;
 use playout_core::EndAction;
 use playout_core::config::OutputFormat;
+use playout_core::slides::Slides;
 
+use crate::deck::Deck;
 use crate::lock;
 use crate::output::{Output, ProgramStats, SinkStats};
 use crate::outputs::{AudioLevels, OutputTarget};
@@ -69,6 +71,12 @@ pub enum Event {
     Ended { path: PathBuf, action: EndAction },
     /// Errore di una clip (in onda o pronta). Se era in onda, l'uscita va in nero.
     Error { path: PathBuf, message: String },
+    /// Una pagina (da 0) non si disegna: in uscita resta quella di prima.
+    PageError {
+        path: PathBuf,
+        page: usize,
+        message: String,
+    },
     /// Livelli audio del program, ogni [`crate::LEVEL_INTERVAL`].
     Levels(AudioLevels),
 }
@@ -82,6 +90,8 @@ pub struct Status {
     pub duration: Option<Duration>,
     pub paused: bool,
     pub black: bool,
+    /// Pagina (da 0) e totale, se in onda ci sono slide.
+    pub slide: Option<(usize, usize)>,
 }
 
 struct Clip {
@@ -197,6 +207,40 @@ impl Channel {
         Ok(())
     }
 
+    /// Prepara un deck di slide sulla prima pagina. `path` è il file, per eventi e stato.
+    pub fn cue_deck(&self, path: &Path, slides: Box<dyn Slides>) -> Result<()> {
+        let weak = Arc::downgrade(&self.inner);
+        let player = Player::open_deck(path, slides, self.inner.format, move |id, msg| {
+            if let Some(inner) = weak.upgrade() {
+                on_player_msg(&inner, id, msg);
+            }
+        })?;
+        let event = Event::Cued {
+            path: player.path.clone(),
+            duration: None,
+        };
+        let end_action = EndAction::Hold;
+        let old = self.inner.lock().cued.replace(Clip { player, end_action });
+        drop(old);
+        self.inner.emit(event);
+        Ok(())
+    }
+
+    /// Porta le slide in onda alla pagina `page` (da 0). Torna subito: il frame cambia
+    /// appena la pagina è disegnata.
+    pub fn page(&self, page: usize) -> Result<()> {
+        let st = self.inner.lock();
+        st.deck()?.go(page)
+    }
+
+    /// Avanti (`delta` > 0) o indietro di `delta` pagine; al primo e all'ultimo resta lì.
+    pub fn turn(&self, delta: i64) -> Result<()> {
+        let st = self.inner.lock();
+        let deck = st.deck()?;
+        let last = deck.pages() as i64 - 1;
+        deck.go((deck.page() as i64).saturating_add(delta).clamp(0, last) as usize)
+    }
+
     /// Manda in onda la clip pronta, con un taglio.
     pub fn take(&self) -> Result<()> {
         let mut st = self.inner.lock();
@@ -233,31 +277,33 @@ impl Channel {
     /// Mette in pausa la clip in onda: in uscita resta il frame corrente.
     pub fn pause(&self) -> Result<()> {
         let mut st = self.inner.lock();
-        st.current
-            .as_ref()
-            .context("nessuna clip in onda")?
-            .player
-            .pause()?;
+        let clip = st.current.as_ref().context("nessuna clip in onda")?;
+        if clip.player.deck().is_some() {
+            bail!("le slide non si mettono in pausa");
+        }
+        clip.player.pause()?;
         st.paused = true;
         Ok(())
     }
 
     /// Salta a una posizione della clip in onda.
     pub fn seek(&self, position: Duration) -> Result<()> {
-        self.inner
-            .lock()
-            .current
-            .as_ref()
-            .context("nessuna clip in onda")?
-            .player
-            .seek(position)
+        let st = self.inner.lock();
+        let clip = st.current.as_ref().context("nessuna clip in onda")?;
+        if clip.player.deck().is_some() {
+            bail!("nelle slide si cambia pagina, non posizione");
+        }
+        clip.player.seek(position)
     }
 
     /// Va in nero e mette in pausa la clip in onda, che resta caricata.
     pub fn black(&self) -> Result<()> {
         let mut st = self.inner.lock();
         st.cut_to_black(&self.inner.output);
-        if let Some(clip) = &st.current {
+        // Le slide non si fermano: in nero si può già cambiare pagina.
+        if let Some(clip) = &st.current
+            && clip.player.deck().is_none()
+        {
             clip.player.pause()?;
             st.paused = true;
         }
@@ -304,6 +350,7 @@ impl Channel {
             cued: st.cued.as_ref().map(|c| c.player.path.clone()),
             paused: st.paused,
             black: st.black,
+            slide: st.deck().ok().map(|d| (d.page(), d.pages())),
             ..Status::default()
         };
         drop(st);
@@ -323,6 +370,14 @@ impl Channel {
     /// Frame della clip arrivati all'uscita dall'ultimo take o ripresa.
     pub fn program_stats(&self) -> ProgramStats {
         self.inner.output.program_stats()
+    }
+}
+
+impl State {
+    /// Le slide in onda.
+    fn deck(&self) -> Result<&Deck> {
+        let clip = self.current.as_ref().context("nessuna clip in onda")?;
+        clip.player.deck().context("in onda non ci sono slide")
     }
 }
 
@@ -366,6 +421,23 @@ fn on_player_msg(inner: &Inner, id: u64, msg: PlayerMsg) {
                 path: clip.player.path.clone(),
                 message,
             });
+        }
+        PlayerMsg::PageError(page, message) => {
+            let clip = st
+                .current
+                .iter()
+                .chain(&st.cued)
+                .find(|c| c.player.id == id);
+            let path = clip.map(|c| c.player.path.clone());
+            drop(st);
+            tracing::error!(clip = id, "pagina {}: {message}", page + 1);
+            if let Some(path) = path {
+                inner.emit(Event::PageError {
+                    path,
+                    page,
+                    message,
+                });
+            }
         }
         // Errore durante l'apertura: `cue` lo restituisce già al chiamante.
         PlayerMsg::Error(message) => tracing::warn!(clip = id, "{message}"),

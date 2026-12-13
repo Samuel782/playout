@@ -26,6 +26,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gstreamer = "0.25"
 gstreamer-video = "0.25"
 gstreamer-pbutils = "0.25"
+hayro = "0.10"
 wry = "0.58"
 tao = "0.38"
 raw-window-handle = "0.6"
@@ -41,6 +42,18 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Il disegno dei PDF senza ottimizzazioni è troppo lento anche per le prove.
+[profile.dev.package.hayro]
+opt-level = 3
+[profile.dev.package.hayro-interpret]
+opt-level = 3
+[profile.dev.package.hayro-syntax]
+opt-level = 3
+[profile.dev.package.vello_cpu]
+opt-level = 3
+[profile.dev.package.vello_common]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

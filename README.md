@@ -29,7 +29,8 @@ scripts/make-test-media.sh                 # clip di prova in testmedia/ (solo m
 `--no-window` per nessuna) e legge i comandi dal terminale: `load <file> [black] [vol=0.8]`,
 `play`, `pause`, `seek 1:30`, `black`, `stop`, `vol`, `master`, `vu`, `status`, `stats`,
 `quit`. `load` prepara la clip, `play` la manda in onda con un taglio; alla fine resta
-l'ultimo frame, oppure nero con `load <file> black`.
+l'ultimo frame, oppure nero con `load <file> black`. Con un PDF, `load` e `play` partono dalla
+prima slide; poi `next`, `prev`, `page <n>`.
 
 Uscite: l'audio va sulla scheda di default (`--audio-device`, `--audio-channels L,R`,
 `--audio-offset ms` per allinearla, `--no-audio` per toglierla). `--ndi` (o `--ndi=nome`) aggiunge
@@ -48,7 +49,8 @@ offset_ms = 0
 ```
 
 `bench` manda in onda i file senza finestra e misura i frame al secondo della clip e il
-buco più lungo fra due frame.
+buco più lungo fra due frame. Di un PDF misura quanto passa da un cambio di slide al frame
+nuovo in uscita.
 
 `webcap` accetta `--url`, `--placement visible|offscreen|behind|covered|transparent`,
 `--seconds`, `--snapshot frame.ppm`. Su macOS chiede i permessi *Registrazione schermo* e
@@ -73,6 +75,7 @@ playout project preflight   # riverifica tutto; esce con errore se un media non 
 ```
 
 Sale, sessioni, panel e relatori si indicano per nome o per id (quello fra `[ ]` in `show`).
+Un PDF diventa un contributo di slide (PPTX e Keynote per ora vanno esportati in PDF).
 `add contributo` copia il file nel progetto (una volta sola anche se usato più volte), legge
 le info, fa la miniatura decodificando un frame e controlla il file rispetto al formato
 d'uscita: risoluzione, proporzioni, frame rate, VFR, interlacciato, audio assente o mono.

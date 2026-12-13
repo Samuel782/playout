@@ -11,7 +11,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use playout_core::config::OutputFormat;
 use playout_engine::{
-    AudioProbe, Channel, ClipOptions, EndAction, Event, OutputTarget, VideoProbe,
+    AudioProbe, Channel, ClipOptions, EndAction, Event, OutputTarget, Slides, VideoProbe,
 };
 
 const W: u32 = 320;
@@ -433,4 +433,85 @@ fn inizio_fine_e_loop() {
         ..ClipOptions::default()
     };
     assert!(ch.cue(clip, bad).is_err(), "fine prima dell'inizio");
+}
+
+/// Deck finto: ogni pagina è un grigio diverso; quella con grigio 0 non si disegna.
+struct Grays(Vec<u8>);
+
+impl Slides for Grays {
+    fn pages(&self) -> usize {
+        self.0.len()
+    }
+
+    fn render(&mut self, page: usize, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+        let gray = self.0[page];
+        anyhow::ensure!(gray != 0, "pagina rotta");
+        Ok([gray, gray, gray, 255].repeat((width * height) as usize))
+    }
+}
+
+#[test]
+fn slide_avanti_indietro_e_nero() {
+    let _one = serial();
+    let (ch, rx, px) = channel();
+    let luma = |px: &Pixels| px.center.load(Ordering::Relaxed);
+    // Grigi 60, 130, 200 → luma limitata (16–235) circa 68, 128, 188.
+    let near = |px: &Pixels, want: u8, what: &str| {
+        let got = luma(px);
+        assert!(got.abs_diff(want) <= 6, "{what}: luma {got}, attesa {want}");
+    };
+
+    assert!(ch.turn(1).is_err(), "senza slide in onda");
+    ch.cue_deck(
+        Path::new("deck.pdf"),
+        Box::new(Grays(vec![60, 130, 200, 0])),
+    )
+    .unwrap();
+    wait_for(&rx, |e| matches!(e, Event::Cued { .. }));
+    settle();
+    assert_eq!(luma(&px), NERO, "il cue non va in onda");
+
+    ch.take().unwrap();
+    settle();
+    near(&px, 68, "prima pagina");
+    assert_eq!(ch.status().slide, Some((0, 4)));
+    ch.turn(1).unwrap();
+    settle();
+    near(&px, 128, "avanti");
+    ch.page(2).unwrap();
+    settle();
+    near(&px, 188, "salto");
+    ch.turn(-1).unwrap();
+    settle();
+    near(&px, 128, "indietro");
+
+    // Ai bordi si resta; fuori dal deck è un errore.
+    ch.turn(-10).unwrap();
+    assert_eq!(ch.status().slide, Some((0, 4)));
+    assert!(ch.page(4).is_err());
+    assert!(ch.pause().is_err());
+    assert!(ch.seek(Duration::ZERO).is_err());
+
+    // Una pagina rotta non manda in nero: resta quella di prima.
+    ch.page(2).unwrap();
+    settle();
+    ch.page(3).unwrap();
+    let ev = wait_for(&rx, |e| matches!(e, Event::PageError { .. }));
+    assert!(matches!(ev, Event::PageError { page: 3, .. }), "{ev:?}");
+    settle();
+    near(&px, 188, "pagina rotta");
+
+    // In nero si cambia pagina senza scoprire l'uscita.
+    ch.black().unwrap();
+    ch.page(0).unwrap();
+    settle();
+    assert_eq!(luma(&px), NERO);
+    ch.resume().unwrap();
+    settle();
+    near(&px, 68, "dopo il nero");
+
+    ch.stop();
+    settle();
+    assert_eq!(luma(&px), NERO);
+    assert_eq!(ch.status().slide, None);
 }

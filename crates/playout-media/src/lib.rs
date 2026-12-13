@@ -4,6 +4,8 @@
 //! La miniatura decodifica davvero un frame: se non riesce, il media è in errore anche
 //! quando le info sembrano buone.
 
+pub mod pdf;
+
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -92,6 +94,10 @@ pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
     let _ = std::fs::remove_file(&thumb);
     media.info = None;
     media.preflight = Preflight::default();
+    if pdf::is_pdf(&path) {
+        pdf::analyze(&path, &thumb, format, media);
+        return;
+    }
     let info = match probe(&path) {
         Ok(info) => info,
         Err(e) => {
@@ -117,7 +123,10 @@ pub fn recheck(dir: &Path, project: &mut Project) {
             .is_ok_and(|f| f.len() == m.size)
             && project::thumb_path(dir, &m.id).is_file();
         match &m.info {
-            Some(info) if unchanged => m.preflight = preflight::check(info, &format),
+            // Gli avvisi di un PDF nascono dal disegno delle pagine: si rileggono.
+            Some(info) if unchanged && info.kind != MediaKind::Pdf => {
+                m.preflight = preflight::check(info, &format)
+            }
             _ => analyze(dir, m, &format),
         }
     }
@@ -149,6 +158,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
             .first()
             .and_then(|s| describe(s.upcast_ref())),
         duration_ms,
+        pages: None,
         video: video.map(|v| {
             let fps = v.framerate();
             VideoInfo {

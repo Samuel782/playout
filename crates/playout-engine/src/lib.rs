@@ -11,6 +11,7 @@
 
 mod bus;
 mod channel;
+mod deck;
 mod health;
 mod output;
 mod outputs;
@@ -29,6 +30,7 @@ pub use outputs::{
     Ndi, OutputTarget, SampleProbe, VideoProbe, VideoWindow, audio_devices, branch,
 };
 pub use playout_core::EndAction;
+pub use playout_core::slides::Slides;
 
 /// Inizializza GStreamer. Si può chiamare più volte.
 pub fn init() -> anyhow::Result<()> {

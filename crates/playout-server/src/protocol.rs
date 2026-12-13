@@ -159,7 +159,8 @@ pub enum Msg<'a> {
     Ended {
         item: Option<&'a str>,
     },
-    /// Errore di un contributo in onda o pronto: è stato tolto.
+    /// Errore di un contributo in onda o pronto: è stato tolto. Arriva anche per una pagina
+    /// di slide che non si disegna: allora il contributo resta, sulla pagina di prima.
     ClipError {
         item: Option<&'a str>,
         message: &'a str,

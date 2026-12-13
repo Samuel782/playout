@@ -3,4 +3,8 @@ import type { AudioInfo } from "./AudioInfo";
 import type { MediaKind } from "./MediaKind";
 import type { VideoInfo } from "./VideoInfo";
 
-export type MediaInfo = { kind: MediaKind, container?: string | null, duration_ms?: number, video?: VideoInfo | null, audio?: AudioInfo | null, };
+export type MediaInfo = { kind: MediaKind, container?: string | null, duration_ms?: number, 
+/**
+ * Pagine di un deck.
+ */
+pages?: number, video?: VideoInfo | null, audio?: AudioInfo | null, };

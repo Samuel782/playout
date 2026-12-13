@@ -1,9 +1,10 @@
 //! `playout run`: uscita fullscreen su uno schermo, comandata da tastiera nel terminale.
 
+use std::hash::{DefaultHasher, Hasher};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use playout_engine::{
     AudioDevice, AudioLevels, Channel, ClipOptions, EndAction, Event, Ndi, OutputTarget, Status,
     VideoProbe, VideoWindow,
 };
+use playout_media::pdf::{self, PdfDeck};
 use tao::dpi::LogicalSize;
 use tao::event::{Event as WinEvent, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
@@ -113,7 +115,9 @@ fn parse_channels(s: &str) -> Result<(u32, u32)> {
 const HELP: &str = "\
 Comandi:
   load <file> [black] [vol=0.8]
-                        prepara una clip o un'immagine (black = nero alla fine)
+                        prepara una clip, un'immagine o un PDF (black = nero alla fine)
+  next | prev           slide avanti / indietro
+  page <n>              salta a una slide
   play                  manda in onda la clip pronta, o riprende dopo pausa/nero
   pause                 pausa (resta il frame)
   seek <s | m:ss>       salta a una posizione
@@ -163,15 +167,27 @@ pub fn bench(
     config: &Config,
     files: &[PathBuf],
 ) -> Result<()> {
+    // Impronta dell'ultimo frame in uscita: per cronometrare i cambi di slide.
+    let frame = Arc::new(AtomicU64::new(0));
+    let seen = frame.clone();
     let mut targets: Vec<Box<dyn OutputTarget>> =
-        vec![Box::new(VideoProbe(Arc::new(|_: &[u8]| {})))];
+        vec![Box::new(VideoProbe(Arc::new(move |data: &[u8]| {
+            let mut h = DefaultHasher::new();
+            data.iter().step_by(101).for_each(|b| h.write_u8(*b));
+            seen.store(h.finish(), Ordering::Relaxed);
+        })))];
     targets.extend(outputs.targets(config, false));
     let labels: Vec<String> = targets.iter().map(|t| t.label()).collect();
     let (ch, events) = Channel::new(format, targets)?;
     ch.start()?;
     println!("Uscita {format} → {}", labels.join(", "));
     for file in files {
-        if let Err(e) = bench_one(&ch, &events, file) {
+        let result = if pdf::is_pdf(file) {
+            bench_slides(&ch, &frame, file)
+        } else {
+            bench_one(&ch, &events, file)
+        };
+        if let Err(e) = result {
             println!("{:<24} ERRORE: {e:#}", file_name(file));
         }
         ch.stop();
@@ -179,9 +195,86 @@ pub fn bench(
     Ok(())
 }
 
+/// Sfoglia un deck e misura quanto passa dal comando al frame nuovo in uscita.
+fn bench_slides(ch: &Channel, frame: &AtomicU64, file: &Path) -> Result<()> {
+    let opened = Instant::now();
+    cue(ch, file, ClipOptions::default())?;
+    let open_ms = opened.elapsed().as_millis();
+    ch.take()?;
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, pages) = ch.status().slide.context("non sono slide")?;
+
+    // `pace`: il tempo fra un comando e l'altro, in cui si preparano le pagine vicine.
+    let turn = |go: &dyn Fn() -> Result<()>, pace: u64| -> Result<Option<Duration>> {
+        std::thread::sleep(Duration::from_millis(pace));
+        let before = frame.load(Ordering::Relaxed);
+        let start = Instant::now();
+        go()?;
+        while frame.load(Ordering::Relaxed) == before {
+            if start.elapsed() > Duration::from_secs(3) {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Some(start.elapsed()))
+    };
+    let report = |name: &str, times: Vec<Option<Duration>>| {
+        let done: Vec<u128> = times.iter().flatten().map(|d| d.as_millis()).collect();
+        println!(
+            "  {name:<8} {:>3} cambi   media {:>4} ms   max {:>4} ms   senza cambio {}",
+            times.len(),
+            done.iter().sum::<u128>() / done.len().max(1) as u128,
+            done.iter().max().copied().unwrap_or(0),
+            times.len() - done.len(),
+        );
+    };
+    println!(
+        "{:<24} {pages} pagine, prima pagina pronta in {open_ms} ms",
+        file_name(file)
+    );
+    let mut times = Vec::new();
+    for _ in 1..pages {
+        times.push(turn(&|| ch.turn(1), 400)?);
+    }
+    report("avanti", times);
+    let mut times = Vec::new();
+    for _ in 1..pages.min(20) {
+        times.push(turn(&|| ch.turn(-1), 400)?);
+    }
+    report("indietro", times);
+    // Chi preme in fretta arriva mentre si disegna ancora la pagina vicina.
+    ch.page(0)?;
+    let mut times = Vec::new();
+    for _ in 1..pages.min(30) {
+        times.push(turn(&|| ch.turn(1), 100)?);
+    }
+    report("veloci", times);
+    if pages > 10 {
+        let mut times = Vec::new();
+        for i in 0..20 {
+            // Salti lontani, fuori dalle pagine già pronte.
+            let page = (i * (pages / 2 + 1) + 3) % pages;
+            times.push(turn(&|| ch.page(page), 400)?);
+        }
+        report("salti", times);
+    }
+    let dropped: u64 = ch.sink_stats().iter().map(|(_, s)| s.dropped).sum();
+    println!("  uscite scartati {dropped}");
+    Ok(())
+}
+
+/// Prepara un file: i PDF come slide, il resto come clip.
+fn cue(ch: &Channel, file: &Path, options: ClipOptions) -> Result<()> {
+    if pdf::is_pdf(file) {
+        ch.cue_deck(file, Box::new(PdfDeck::open(file)?))
+    } else {
+        ch.cue(file, options)
+    }
+}
+
 fn bench_one(ch: &Channel, events: &Receiver<Event>, file: &Path) -> Result<()> {
     while events.try_recv().is_ok() {}
-    ch.cue(file, EndAction::Hold)?;
+    cue(ch, file, EndAction::Hold.into())?;
     // `cue` manda l'evento Cued, con la durata, prima di tornare.
     let duration = events.try_iter().find_map(|e| match e {
         Event::Cued { duration, .. } => duration,
@@ -330,7 +423,7 @@ pub fn run(args: RunArgs, config: &Config) -> Result<()> {
     std::thread::spawn(move || {
         // Il primo cue qui e non sul main thread: il preroll non deve bloccare la finestra.
         if let Some(file) = first
-            && let Err(e) = input.cue(&file, EndAction::Hold)
+            && let Err(e) = cue(&input, &file, EndAction::Hold.into())
         {
             eprintln!("! {e:#}");
         }
@@ -387,7 +480,7 @@ fn execute(ch: &Channel, vu: &AtomicBool, line: &str) -> Result<Flow> {
         "" => {}
         "load" => {
             let (path, options) = parse_load(rest)?;
-            ch.cue(&PathBuf::from(unquote(path)), options)?;
+            cue(ch, &PathBuf::from(unquote(path)), options)?;
         }
         "vol" => ch.set_volume(parse_volume(rest)?)?,
         "master" => ch.set_master_volume(parse_volume(rest)?),
@@ -403,6 +496,12 @@ fn execute(ch: &Channel, vu: &AtomicBool, line: &str) -> Result<Flow> {
             }
         }
         "pause" => ch.pause()?,
+        "next" => ch.turn(1)?,
+        "prev" => ch.turn(-1)?,
+        "page" => {
+            let n: usize = rest.parse().context("uso: page <n>")?;
+            ch.page(n.checked_sub(1).context("le pagine partono da 1")?)?;
+        }
         "seek" => ch.seek(parse_time(rest)?)?,
         "black" => ch.black()?,
         "stop" => ch.stop(),
@@ -506,6 +605,7 @@ pub(crate) fn fmt_time(d: Duration) -> String {
 fn print_status(s: &Status) {
     let name = |p: &Option<PathBuf>| p.as_deref().map_or("-".into(), file_name);
     let time = match (s.position, s.duration) {
+        _ if let Some((page, pages)) = s.slide => format!("slide {} di {pages}", page + 1),
         (Some(p), Some(d)) => format!("{} / {}", fmt_time(p), fmt_time(d)),
         (Some(p), None) => fmt_time(p),
         _ => "-".into(),
@@ -540,6 +640,11 @@ fn print_event(ev: &Event) {
             }
         ),
         Event::Error { path, message } => eprintln!("! errore su {}: {message}", path.display()),
+        Event::PageError {
+            path,
+            page,
+            message,
+        } => eprintln!("! {} pagina {}: {message}", path.display(), page + 1),
         Event::Levels(l) => print_levels(l),
     }
 }

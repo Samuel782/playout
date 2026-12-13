@@ -16,8 +16,10 @@ use anyhow::{Context, Result, bail};
 use gst::prelude::*;
 use gstreamer as gst;
 use playout_core::config::OutputFormat;
+use playout_core::slides::Slides;
 
 use crate::bus;
+use crate::deck::Deck;
 use crate::output::{AUDIO_CAPS, audio_producer, raw_caps};
 
 const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif"];
@@ -45,6 +47,8 @@ impl Segment {
 pub(crate) enum PlayerMsg {
     Eos,
     Error(String),
+    /// Una pagina (da 0) di un deck non si disegna.
+    PageError(usize, String),
 }
 
 /// Il nome della pipeline è anche il nome del producer di `intersink`.
@@ -52,6 +56,8 @@ pub(crate) struct Player {
     pub(crate) id: u64,
     pub(crate) path: PathBuf,
     timing: Timing,
+    /// Solo per le slide.
+    deck: Option<Deck>,
 }
 
 /// Posizione e durata di un player, interrogabili senza tenere il lock del canale.
@@ -99,10 +105,14 @@ impl Player {
             .canonicalize()
             .with_context(|| format!("file non trovato: {}", path.display()))?;
         let uri = gst::glib::filename_to_uri(&path, None).context("percorso non valido")?;
-        let is_image = path
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| IMAGE_EXT.contains(&e.to_ascii_lowercase().as_str()));
+            .map(str::to_ascii_lowercase);
+        if ext.as_deref() == Some("pdf") {
+            bail!("un PDF si prepara come slide");
+        }
+        let is_image = ext.is_some_and(|e| IMAGE_EXT.contains(&e.as_str()));
 
         let segment = if is_image {
             Segment::default()
@@ -198,6 +208,7 @@ impl Player {
                 is_image,
                 segment,
             },
+            deck: None,
         };
         player.preroll()?;
         if !segment.is_whole() {
@@ -205,6 +216,42 @@ impl Player {
             player.preroll()?;
         }
         Ok(player)
+    }
+
+    /// Come [`Player::open`], per un deck di slide: in pausa sulla prima pagina.
+    pub(crate) fn open_deck(
+        path: &Path,
+        slides: Box<dyn Slides>,
+        format: OutputFormat,
+        on_msg: impl Fn(u64, PlayerMsg) + Clone + Send + 'static,
+    ) -> Result<Self> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let producer = format!("playout-clip-{id}");
+        let on_page = on_msg.clone();
+        let (deck, pipeline) = Deck::open(&producer, slides, format, move |page, message| {
+            on_page(id, PlayerMsg::PageError(page, message))
+        })?;
+        bus::spawn(format!("player-{id}-bus"), &pipeline, move |msg| {
+            if let gst::MessageView::Error(e) = msg.view() {
+                on_msg(id, PlayerMsg::Error(bus::text(&e.error(), e.debug())))
+            }
+        })?;
+        let player = Self {
+            id,
+            path: path.to_path_buf(),
+            timing: Timing {
+                pipeline,
+                is_image: true,
+                segment: Segment::default(),
+            },
+            deck: Some(deck),
+        };
+        player.preroll()?;
+        Ok(player)
+    }
+
+    pub(crate) fn deck(&self) -> Option<&Deck> {
+        self.deck.as_ref()
     }
 
     fn preroll(&self) -> Result<()> {

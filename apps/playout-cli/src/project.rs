@@ -215,6 +215,9 @@ fn print_media(m: &Media, indent: &str) {
         if let Some(d) = info.duration_ms {
             line += &format!("  {}", fmt_time(Duration::from_millis(d)));
         }
+        if let Some(n) = info.pages {
+            line += &format!("  {n} pagine");
+        }
         if let Some(v) = &info.video {
             line += &format!("  {}x{}", v.width, v.height);
             if info.kind == MediaKind::Video {
