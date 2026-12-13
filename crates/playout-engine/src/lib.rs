@@ -21,7 +21,7 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::Context;
 use gstreamer as gst;
 
-pub use channel::{Channel, ClipOptions, Event, Status};
+pub use channel::{Channel, ClipOptions, Event, Status, native_handle};
 pub use health::{HealthReport, health_check, ndi_runtime};
 pub use output::{ProgramStats, SinkStats};
 pub use outputs::{

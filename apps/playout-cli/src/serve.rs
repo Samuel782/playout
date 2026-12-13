@@ -1,11 +1,9 @@
 //! `playout serve`: apre le uscite della sala e il server di controllo sul progetto.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use playout_core::{Config, Project};
 use playout_server::{Preview, Server};
 use tokio::sync::Notify;
@@ -32,16 +30,9 @@ pub struct ServeArgs {
 pub fn serve(args: ServeArgs, config: &Config) -> Result<()> {
     let project = Project::load(&args.project)?;
     let format = project.format;
-    let ip = if args.lan {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    };
-    let addr = SocketAddr::new(ip, args.port.unwrap_or(config.server_port));
     // Si apre la porta subito, così un errore esce prima della finestra.
-    let listener =
-        std::net::TcpListener::bind(addr).with_context(|| format!("porta {addr} occupata?"))?;
-    listener.set_nonblocking(true)?;
+    let listener = playout_server::bind(args.lan, args.port.unwrap_or(config.server_port), 1)?;
+    let addr = listener.local_addr()?;
 
     let preview = Preview::new();
     let (program, events) = run::open(
@@ -68,27 +59,13 @@ pub fn serve(args: ServeArgs, config: &Config) -> Result<()> {
     let stop = Arc::new(Notify::new());
     let server_stop = stop.clone();
     let proxy = program.event_loop.create_proxy();
-    let thread = std::thread::spawn(move || {
-        let result = tokio::runtime::Runtime::new()
-            .context("avvio di tokio")
-            .and_then(|rt| {
-                let result = rt.block_on(async {
-                    let listener = tokio::net::TcpListener::from_std(listener)?;
-                    let stop = async {
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {}
-                            () = server_stop.notified() => {}
-                        }
-                    };
-                    server.run(listener, stop).await
-                });
-                // Chiude anche le connessioni aperte e i comandi in corso.
-                rt.shutdown_timeout(Duration::from_secs(2));
-                Ok(result?)
-            });
-        if let Err(e) = result {
-            eprintln!("! server: {e:#}");
+    let stop_on = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = server_stop.notified() => {}
         }
+    };
+    let thread = server.spawn(listener, stop_on, move || {
         let _ = proxy.send_event(());
     });
 

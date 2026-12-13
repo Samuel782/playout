@@ -18,7 +18,8 @@ const BOUNDARY: &str = "frame";
 /// sue uscite, poi si passa al server.
 #[derive(Clone)]
 pub struct Preview {
-    frames: watch::Sender<Bytes>,
+    /// L'ultimo frame del program; `None` finché il canale non ne ha fatto uno.
+    frames: watch::Sender<Option<Bytes>>,
 }
 
 impl Default for Preview {
@@ -30,7 +31,7 @@ impl Default for Preview {
 impl Preview {
     pub fn new() -> Self {
         Self {
-            frames: watch::Sender::new(Bytes::new()),
+            frames: watch::Sender::new(None),
         }
     }
 
@@ -41,7 +42,7 @@ impl Preview {
             width: 480,
             fps: 10,
             on_frame: Arc::new(move |jpeg: &[u8]| {
-                frames.send_replace(Bytes::copy_from_slice(jpeg));
+                frames.send_replace(Some(Bytes::copy_from_slice(jpeg)));
             }),
         })
     }
@@ -55,10 +56,9 @@ pub(crate) async fn jpeg(State(app): State<Arc<App>>) -> Response {
     let Some(p) = preview(&app) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let frame = p.frames.borrow().clone();
-    if frame.is_empty() {
+    let Some(frame) = p.frames.borrow().clone() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
+    };
     (
         [
             (header::CONTENT_TYPE, "image/jpeg"),
@@ -77,11 +77,10 @@ pub(crate) async fn mjpeg(State(app): State<Arc<App>>) -> Response {
     // Il primo frame subito, poi uno per ogni frame nuovo. Un client lento salta frame.
     rx.mark_changed();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        // Prima del primo frame del canale il valore è vuoto: non è un JPEG.
+        // Prima del primo frame del canale non c'è niente da mandare: si aspetta.
         let frame = loop {
             rx.changed().await.ok()?;
-            let frame = rx.borrow_and_update().clone();
-            if !frame.is_empty() {
+            if let Some(frame) = rx.borrow_and_update().clone() {
                 break frame;
             }
         };

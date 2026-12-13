@@ -3,20 +3,16 @@
   // contributo (inizio/fine, loop, volume, fine), info e preflight del media.
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
-  import { KIND_NAME, SYMBOL, fmt, itemDuration, media as findMedia, parseTime, rows, status } from "./rundown";
+  import { KIND_NAME, SYMBOL, fmt, itemDuration, parseTime, status } from "./rundown";
   import type { Item } from "./types/Item";
   import type { Panel } from "./types/Panel";
   import type { Speaker } from "./types/Speaker";
 
-  const project = $derived(server.project!);
-  const row = $derived(rows(project).find((r) => r.id === ui.selected));
-  const speakers = $derived(project.rooms.flatMap((r) => r.sessions).flatMap((s) => s.panels).flatMap((p) => p.speakers));
-  const panel = $derived(
-    project.rooms.flatMap((r) => r.sessions).flatMap((s) => s.panels).find((p) => p.id === ui.selected),
-  );
-  const speaker = $derived(speakers.find((s) => s.id === ui.selected));
-  const it = $derived(speakers.flatMap((s) => s.items).find((i) => i.id === ui.selected));
-  const m = $derived(findMedia(project, it?.media));
+  const row = $derived(ui.selected ? server.rundown.byId.get(ui.selected) : undefined);
+  const panel = $derived(row?.kind === "panel" ? row.node : undefined);
+  const speaker = $derived(row?.kind === "speaker" ? row.node : undefined);
+  const it = $derived(row?.kind === "item" ? row.node : undefined);
+  const m = $derived(row?.kind === "item" ? row.media : undefined);
 
   const text = (v: string) => (v.trim() ? v.trim() : null);
 
@@ -53,8 +49,9 @@
     setItem(i, { [field]: ms });
   }
 
-  function validTime(e: Event & { currentTarget: HTMLInputElement }) {
-    if (e instanceof KeyboardEvent && e.key === "Enter") e.currentTarget.blur();
+  /** Invio conferma il campo (il valore si applica al blur). */
+  function blurOnEnter(e: KeyboardEvent & { currentTarget: HTMLInputElement }) {
+    if (e.key === "Enter") e.currentTarget.blur();
   }
 </script>
 
@@ -119,7 +116,7 @@
               placeholder="0:00.0"
               value={it.in_ms != null ? fmt(it.in_ms, true) : ""}
               onchange={(e) => setTime(it, "in_ms", e.currentTarget)}
-              onkeydown={validTime}
+              onkeydown={blurOnEnter}
             />
           </label>
           <label>
@@ -128,7 +125,7 @@
               placeholder={fmt(m?.info?.duration_ms, true)}
               value={it.out_ms != null ? fmt(it.out_ms, true) : ""}
               onchange={(e) => setTime(it, "out_ms", e.currentTarget)}
-              onkeydown={validTime}
+              onkeydown={blurOnEnter}
             />
           </label>
         </div>

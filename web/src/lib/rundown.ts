@@ -4,19 +4,25 @@
 import type { Item } from "./types/Item";
 import type { Level } from "./types/Level";
 import type { Media } from "./types/Media";
+import type { Panel } from "./types/Panel";
 import type { Project } from "./types/Project";
+import type { Room } from "./types/Room";
+import type { Session } from "./types/Session";
+import type { Speaker } from "./types/Speaker";
 
 export type Kind = "room" | "session" | "panel" | "speaker" | "item";
 
-/** Una riga del rundown. `parent` è l'id del genitore, `index` la posizione fra i fratelli. */
-export type Row = {
-  kind: Kind;
-  id: string;
-  parent: string;
-  index: number;
-  depth: number;
-  name: string;
-};
+/**
+ * Una riga del rundown, con il suo elemento. `parent` è l'id del genitore, `index` la
+ * posizione fra i fratelli.
+ */
+export type Row = { id: string; parent: string; index: number; depth: number; name: string } & (
+  | { kind: "room"; node: Room }
+  | { kind: "session"; node: Session }
+  | { kind: "panel"; node: Panel }
+  | { kind: "speaker"; node: Speaker }
+  | { kind: "item"; node: Item; media: Media | undefined }
+);
 
 export const CHILD: Record<Kind, Kind | null> = {
   room: "session",
@@ -24,14 +30,6 @@ export const CHILD: Record<Kind, Kind | null> = {
   panel: "speaker",
   speaker: "item",
   item: null,
-};
-
-export const PARENT: Record<Kind, Kind | null> = {
-  room: null,
-  session: "room",
-  panel: "session",
-  speaker: "panel",
-  item: "speaker",
 };
 
 export const KIND_NAME: Record<Kind, string> = {
@@ -42,46 +40,47 @@ export const KIND_NAME: Record<Kind, string> = {
   item: "contributo",
 };
 
-export function rows(p: Project): Row[] {
-  const out: Row[] = [];
+/** Il rundown in ordine e per id: si calcola una volta per versione del progetto. */
+export type Rundown = { list: Row[]; byId: Map<string, Row> };
+
+export function rundown(p: Project | null): Rundown {
+  if (!p) return { list: [], byId: new Map() };
+  const media = new Map(p.media.map((m) => [m.id, m]));
+  const list: Row[] = [];
   p.rooms.forEach((room, ri) => {
-    out.push({ kind: "room", id: room.id, parent: "", index: ri, depth: 0, name: room.name });
+    list.push({ kind: "room", node: room, id: room.id, parent: "", index: ri, depth: 0, name: room.name });
     room.sessions.forEach((s, si) => {
-      out.push({ kind: "session", id: s.id, parent: room.id, index: si, depth: 1, name: s.name });
+      list.push({ kind: "session", node: s, id: s.id, parent: room.id, index: si, depth: 1, name: s.name });
       s.panels.forEach((panel, pi) => {
-        out.push({ kind: "panel", id: panel.id, parent: s.id, index: pi, depth: 2, name: panel.name });
+        list.push({ kind: "panel", node: panel, id: panel.id, parent: s.id, index: pi, depth: 2, name: panel.name });
         panel.speakers.forEach((sp, spi) => {
-          out.push({ kind: "speaker", id: sp.id, parent: panel.id, index: spi, depth: 3, name: sp.name });
+          list.push({ kind: "speaker", node: sp, id: sp.id, parent: panel.id, index: spi, depth: 3, name: sp.name });
           sp.items.forEach((it, ii) => {
-            const name = media(p, it.media)?.file ?? it.media;
-            out.push({ kind: "item", id: it.id, parent: sp.id, index: ii, depth: 4, name });
+            const m = media.get(it.media);
+            const name = m?.file ?? it.media;
+            list.push({ kind: "item", node: it, media: m, id: it.id, parent: sp.id, index: ii, depth: 4, name });
           });
         });
       });
     });
   });
-  return out;
+  return { list, byId: new Map(list.map((r) => [r.id, r])) };
 }
 
-export function items(p: Project): Item[] {
-  return p.rooms
-    .flatMap((r) => r.sessions)
-    .flatMap((s) => s.panels)
-    .flatMap((x) => x.speakers)
-    .flatMap((s) => s.items);
-}
-
-export function item(p: Project, id: string | null | undefined): Item | undefined {
-  return id ? items(p).find((i) => i.id === id) : undefined;
-}
-
-export function media(p: Project, id: string | undefined): Media | undefined {
-  return id ? p.media.find((m) => m.id === id) : undefined;
+/** La riga di un contributo, se `id` è un contributo. */
+export function itemRow(r: Rundown, id: string | null | undefined) {
+  const row = id ? r.byId.get(id) : undefined;
+  return row?.kind === "item" ? row : undefined;
 }
 
 export function status(m: Media | undefined): Level {
   const levels = (m?.preflight ?? []).map((i) => i.level);
   return levels.includes("error") ? "error" : levels.includes("warning") ? "warning" : "ok";
+}
+
+/** I problemi del preflight, uno per riga (per il tooltip). */
+export function issues(m: Media | undefined): string {
+  return (m?.preflight ?? []).map((i) => i.message).join("\n") || "ok";
 }
 
 export const SYMBOL: Record<Level, string> = { ok: "✓", warning: "⚠", error: "✗" };

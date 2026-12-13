@@ -7,24 +7,28 @@
   import Rundown from "./lib/Rundown.svelte";
   import Transport from "./lib/Transport.svelte";
   import Vu from "./lib/Vu.svelte";
-  import { rows } from "./lib/rundown";
   import { server } from "./lib/server.svelte";
   import { ui } from "./lib/ui.svelte";
 
   let now = $state(performance.now());
   let clock = $state(new Date());
 
-  onMount(() => {
-    server.connect();
+  // Il timer corre a ogni frame solo mentre una clip va davvero.
+  const running = $derived(server.playback.on_air != null && !server.playback.paused && !server.playback.black);
+  $effect(() => {
+    if (!running) return;
+    now = performance.now();
     let frame = requestAnimationFrame(function tick(t) {
       now = t;
       frame = requestAnimationFrame(tick);
     });
+    return () => cancelAnimationFrame(frame);
+  });
+
+  onMount(() => {
+    server.connect();
     const timer = setInterval(() => (clock = new Date()), 1000);
-    return () => {
-      cancelAnimationFrame(frame);
-      clearInterval(timer);
-    };
+    return () => clearInterval(timer);
   });
 
   /** Scorciatoie di regia. Nei campi di testo la tastiera resta al campo. */
@@ -32,7 +36,7 @@
     const t = e.target as HTMLElement;
     if (t.closest("input, textarea, select") || e.metaKey || e.ctrlKey || e.altKey) return;
     const pb = server.playback;
-    const list = server.project ? rows(server.project) : [];
+    const list = server.rundown.list;
     const at = list.findIndex((r) => r.id === ui.selected);
     const select = (i: number) => {
       const r = list[Math.max(0, Math.min(list.length - 1, i))];
@@ -57,8 +61,8 @@
     const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
     if (action) {
       e.preventDefault();
-      if (!e.repeat) action();
-      else if (e.key.startsWith("Arrow")) action();
+      // Tenendo premuto si ripetono solo le frecce.
+      if (!e.repeat || e.key.startsWith("Arrow")) action();
     }
   }
 </script>

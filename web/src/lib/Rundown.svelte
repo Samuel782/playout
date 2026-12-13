@@ -5,32 +5,14 @@
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
   import { uploads } from "./upload.svelte";
-  import {
-    CHILD,
-    KIND_NAME,
-    PARENT,
-    SYMBOL,
-    fmt,
-    item as findItem,
-    itemDuration,
-    media as findMedia,
-    rows,
-    status,
-    type Kind,
-    type Row,
-  } from "./rundown";
+  import { CHILD, KIND_NAME, SYMBOL, fmt, issues, itemDuration, status, type Kind, type Row } from "./rundown";
   import type { Command } from "./types/Command";
 
-  const project = $derived(server.project!);
-  const list = $derived(rows(project));
+  const list = $derived(server.rundown.list);
   const pb = $derived(server.playback);
 
   let fileInput: HTMLInputElement;
   let fileTarget = "";
-
-  function select(r: Row) {
-    ui.selected = r.id;
-  }
 
   async function add(parent: Row | null) {
     const kind: Kind = parent ? CHILD[parent.kind]! : "room";
@@ -39,15 +21,15 @@
       fileInput.click();
       return;
     }
-    const name = `Nuov${kind === "session" ? "a" : "o"} ${KIND_NAME[kind]}`;
-    const cmd: Command =
-      kind === "room"
-        ? { cmd: "add_room", name: "Nuova sala" }
-        : kind === "session"
-          ? { cmd: "add_session", room: parent!.id, name }
-          : kind === "panel"
-            ? { cmd: "add_panel", session: parent!.id, name }
-            : { cmd: "add_speaker", panel: parent!.id, name };
+    const name = `Nuov${kind === "room" || kind === "session" ? "a" : "o"} ${KIND_NAME[kind]}`;
+    const under = parent?.id ?? "";
+    const commands: Record<Exclude<Kind, "item">, Command> = {
+      room: { cmd: "add_room", name },
+      session: { cmd: "add_session", room: under, name },
+      panel: { cmd: "add_panel", session: under, name },
+      speaker: { cmd: "add_speaker", panel: under, name },
+    };
+    const cmd = commands[kind];
     const id = await server.send(cmd).catch(() => undefined);
     if (id) {
       ui.selected = id;
@@ -87,7 +69,7 @@
     }
     if (d?.type !== "node" || d.id === r.id) return null;
     if (r.kind === d.kind) return "before";
-    if (r.kind === PARENT[d.kind]) return "into";
+    if (CHILD[r.kind] === d.kind) return "into";
     return null;
   }
 
@@ -127,26 +109,10 @@
     }
   }
 
-  function dragEnd() {
-    ui.drag = null;
-    ui.drop = null;
-  }
-
   async function filesPicked() {
     const files = [...(fileInput.files ?? [])];
     fileInput.value = "";
     await uploads.addTo(fileTarget, files);
-  }
-
-  function panelOf(id: string) {
-    return project.rooms.flatMap((r) => r.sessions).flatMap((s) => s.panels).find((p) => p.id === id);
-  }
-  function speakerOf(id: string) {
-    return project.rooms
-      .flatMap((r) => r.sessions)
-      .flatMap((s) => s.panels)
-      .flatMap((p) => p.speakers)
-      .find((s) => s.id === id);
   }
 </script>
 
@@ -154,8 +120,6 @@
 
 <div class="rundown" role="tree">
   {#each list as r (r.id)}
-    {@const it = r.kind === "item" ? findItem(project, r.id) : undefined}
-    {@const m = it ? findMedia(project, it.media) : undefined}
     <div
       class="row {r.kind}"
       class:selected={ui.selected === r.id}
@@ -168,24 +132,25 @@
       aria-selected={ui.selected === r.id}
       tabindex="-1"
       draggable={ui.editing !== r.id}
-      onclick={() => select(r)}
+      onclick={() => (ui.selected = r.id)}
       ondblclick={() => (r.kind === "item" ? server.run({ cmd: "cue", item: r.id }) : (ui.editing = r.id))}
       ondragstart={(e) => dragStart(e, r)}
       ondragover={(e) => dragOver(e, r)}
       ondragleave={() => ui.drop?.id === r.id && (ui.drop = null)}
       ondrop={(e) => drop(e, r)}
-      ondragend={dragEnd}
+      ondragend={() => ui.endDrag()}
       onkeydown={() => {}}
     >
-      {#if r.kind === "item" && it}
+      {#if r.kind === "item"}
+        {@const it = r.node}
+        {@const m = r.media}
+        {@const st = status(m)}
         {#if m?.info?.video}
           <img class="thumb" src={`/thumbs/${m.id}.jpg`} alt="" loading="lazy" />
         {:else}
           <span class="thumb empty">♪</span>
         {/if}
-        <span class="status {status(m)}" title={(m?.preflight ?? []).map((i) => i.message).join("\n") || "ok"}>
-          {SYMBOL[status(m)]}
-        </span>
+        <span class="status {st}" title={issues(m)}>{SYMBOL[st]}</span>
         <span class="name">{r.name}</span>
         <span class="flags">
           {#if it.in_ms != null || it.out_ms != null}<span title="inizio/fine">✂</span>{/if}
@@ -198,8 +163,8 @@
         {#if pb.cued === r.id}<span class="badge cue">PRONTO</span>{/if}
       {:else}
         {#if r.kind === "room"}<span class="kind">SALA</span>{/if}
-        {#if r.kind === "panel" && panelOf(r.id)?.start}
-          <span class="time">{panelOf(r.id)?.start}</span>
+        {#if r.kind === "panel" && r.node.start}
+          <span class="time">{r.node.start}</span>
         {/if}
         {#if ui.editing === r.id}
           <input
@@ -216,12 +181,11 @@
         {:else}
           <span class="name">{r.name}</span>
         {/if}
-        {#if r.kind === "panel" && panelOf(r.id)?.moderator}
-          <span class="sub">mod. {panelOf(r.id)?.moderator}</span>
+        {#if r.kind === "panel" && r.node.moderator}
+          <span class="sub">mod. {r.node.moderator}</span>
         {/if}
         {#if r.kind === "speaker"}
-          {@const sp = speakerOf(r.id)}
-          <span class="sub">{[sp?.role, sp?.organization].filter(Boolean).join(", ")}</span>
+          <span class="sub">{[r.node.role, r.node.organization].filter(Boolean).join(", ")}</span>
         {/if}
       {/if}
       <span class="actions">

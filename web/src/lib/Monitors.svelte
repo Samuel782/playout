@@ -2,14 +2,16 @@
   // Preview (contributo pronto) e program (uscita vera, in piccolo), con il timer del
   // contributo in onda.
   import { server } from "./server.svelte";
-  import { fmt, item, media } from "./rundown";
+  import { fmt, itemRow } from "./rundown";
 
   let { now }: { now: number } = $props();
 
-  const project = $derived(server.project!);
   const pb = $derived(server.playback);
-  const cued = $derived(media(project, item(project, pb.cued)?.media));
-  const onAir = $derived(media(project, item(project, pb.on_air)?.media));
+  // Dagli id: il playback arriva 4 volte al secondo, ma gli id cambiano di rado.
+  const cuedId = $derived(pb.cued);
+  const onAirId = $derived(pb.on_air);
+  const cued = $derived(itemRow(server.rundown, cuedId)?.media);
+  const onAir = $derived(itemRow(server.rundown, onAirId)?.media);
   const pos = $derived(server.position(now));
   const dur = $derived(pb.on_air ? pb.duration_ms : null);
   const left = $derived(dur != null && pos != null ? dur - pos : null);

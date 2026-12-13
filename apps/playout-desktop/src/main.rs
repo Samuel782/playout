@@ -7,16 +7,16 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use playout_core::config::OutputFormat;
+use playout_core::project::PROJECT_FILE;
 use playout_core::{Config, Project};
-use playout_engine::{Channel, Ndi, OutputTarget, VideoWindow};
+use playout_engine::{Channel, Ndi, OutputTarget, VideoWindow, native_handle};
 use playout_server::{Preview, Server};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -24,12 +24,12 @@ use tokio::sync::Notify;
 
 const PROGRAM: &str = "program";
 
-/// Progetto aperto: canale, server e indirizzo della UI.
+/// Progetto aperto: il server (che tiene il canale) e l'indirizzo della UI.
 struct Running {
     dir: PathBuf,
     url: String,
-    channel: Channel,
     stop: Arc<Notify>,
+    server: JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -78,7 +78,7 @@ fn start_info() -> StartInfo {
         recent: recent_file()
             .and_then(|f| std::fs::read_to_string(f).ok())
             .map(|s| s.trim().to_owned())
-            .filter(|s| Path::new(s).join("project.json").is_file()),
+            .filter(|s| Path::new(s).join(PROJECT_FILE).is_file()),
         format: config.output.to_string(),
         ndi_name: config.ndi.name,
     }
@@ -150,41 +150,38 @@ fn open(app: &AppHandle, dir: PathBuf, options: Options) -> Result<Running> {
     let config = config();
     let project = Project::load(&dir)?;
     let format = project.format;
-    let listener = bind(options.lan, config.server_port)?;
+    // Se la porta è occupata (un'altra app aperta) si prova una delle 10 dopo.
+    let listener = playout_server::bind(options.lan, config.server_port, 10)?;
     let port = listener.local_addr()?.port();
 
     let preview = Preview::new();
     let mut targets: Vec<Box<dyn OutputTarget>> = vec![preview.output()];
     let window = match options.screen {
-        Some(screen) => Some(program_window(app, screen, options.windowed)?),
+        Some(screen) => {
+            targets.push(Box::new(VideoWindow));
+            Some(program_window(app, screen, options.windowed)?)
+        }
         None => None,
     };
-    if window.is_some() {
-        targets.push(Box::new(VideoWindow));
-    }
     if let Some(name) = options.ndi.filter(|n| !n.trim().is_empty()) {
         targets.push(Box::new(Ndi { name }));
     }
     let (channel, events) = Channel::new(format, targets)?;
     if let Some(w) = &window {
         let handle = native_handle(w)?;
-        // SAFETY: la finestra di uscita non si chiude finché l'app non spegne il canale.
+        // SAFETY: la finestra di uscita si chiude solo con l'app, dopo `shutdown`, che
+        // ferma il server: lì si chiude l'ultima copia del canale.
         unsafe { channel.set_window_handle(handle)? };
     }
     channel.start()?;
 
-    let server = Server::new(&dir, project, channel.clone(), events, Some(preview));
     let stop = Arc::new(Notify::new());
     let server_stop = stop.clone();
-    tauri::async_runtime::spawn(async move {
-        let result = match tokio::net::TcpListener::from_std(listener) {
-            Ok(l) => server.run(l, server_stop.notified()).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            tracing::error!("server: {e}");
-        }
-    });
+    let server = Server::new(&dir, project, channel, events, Some(preview)).spawn(
+        listener,
+        async move { server_stop.notified().await },
+        || {},
+    );
     if let Some(f) = recent_file() {
         let _ = std::fs::create_dir_all(f.parent().expect("file in una cartella"));
         let _ = std::fs::write(f, dir.display().to_string());
@@ -192,25 +189,9 @@ fn open(app: &AppHandle, dir: PathBuf, options: Options) -> Result<Running> {
     Ok(Running {
         dir,
         url: format!("http://127.0.0.1:{port}/"),
-        channel,
         stop,
+        server,
     })
-}
-
-/// Porta del server: quella della configurazione o una delle 10 dopo, se è occupata.
-fn bind(lan: bool, port: u16) -> Result<std::net::TcpListener> {
-    let ip = if lan {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    };
-    for p in port..port.saturating_add(10) {
-        if let Ok(l) = std::net::TcpListener::bind(SocketAddr::new(ip, p)) {
-            l.set_nonblocking(true)?;
-            return Ok(l);
-        }
-    }
-    bail!("porte {port}–{} occupate", port.saturating_add(9))
 }
 
 /// Finestra dell'uscita, senza webview: fullscreen sullo schermo scelto o normale.
@@ -241,17 +222,6 @@ fn program_window(app: &AppHandle, screen: usize, windowed: bool) -> Result<taur
     Ok(window)
 }
 
-fn native_handle(window: &tauri::Window) -> Result<usize> {
-    let handle = window
-        .window_handle()
-        .map_err(|e| anyhow::anyhow!("handle della finestra: {e}"))?;
-    Ok(match handle.as_raw() {
-        RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as usize,
-        RawWindowHandle::Win32(h) => h.hwnd.get() as usize,
-        other => bail!("finestra non supportata: {other:?}"),
-    })
-}
-
 fn config() -> Config {
     Config::default_path()
         .and_then(|p| Config::load(&p).ok())
@@ -263,13 +233,13 @@ fn recent_file() -> Option<PathBuf> {
     Some(Config::default_path()?.parent()?.join("recent.txt"))
 }
 
-/// Ferma server e canale prima che le finestre si chiudano.
+/// Ferma il server prima che le finestre si chiudano: con lui si chiude il canale.
 fn shutdown(app: &AppHandle) {
     let session = app.state::<Session>();
     let running = session.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(r) = running {
         r.stop.notify_one();
-        r.channel.shutdown();
+        let _ = r.server.join();
     }
 }
 

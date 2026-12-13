@@ -7,7 +7,8 @@
   type Screen = { index: number; name: string; width: number; height: number };
   type StartInfo = { recent: string | null; format: string; ndi_name: string };
 
-  const FORMATS = ["1080p25", "1080p30", "1080p50", "1080p60", "2160p25", "2160p30", "2160p50", "2160p60"];
+  // Formati proposti; quello della configurazione si aggiunge se manca.
+  const PRESETS = ["1080p25", "1080p30", "1080p50", "1080p60", "2160p25", "2160p30", "2160p50", "2160p60"];
 
   let dir = $state("");
   let screens = $state<Screen[]>([]);
@@ -20,14 +21,15 @@
   let error = $state("");
   let creating = $state(false);
   let newName = $state("");
-  let newFormat = $state("1080p50");
+  let newFormat = $state("");
+  const formats = $derived(PRESETS.includes(newFormat) || !newFormat ? PRESETS : [newFormat, ...PRESETS]);
 
   onMount(async () => {
-    const info = await invoke<StartInfo>("start_info");
+    const [info, list] = await Promise.all([invoke<StartInfo>("start_info"), invoke<Screen[]>("screens")]);
     dir = info.recent ?? "";
     ndiName = info.ndi_name;
-    newFormat = FORMATS.includes(info.format) ? info.format : "1080p50";
-    screens = await invoke<Screen[]>("screens");
+    newFormat = info.format;
+    screens = list;
     // Di default l'uscita va sul secondo schermo, se c'è; altrimenti finestra di prova.
     if (screens.length > 1) screen = screens[1].index;
     else if (screens.length === 1) {
@@ -82,7 +84,7 @@
       <div class="row">
         <input bind:value={newName} placeholder="Nome dell'evento" />
         <select bind:value={newFormat}>
-          {#each FORMATS as f (f)}<option>{f}</option>{/each}
+          {#each formats as f (f)}<option>{f}</option>{/each}
         </select>
         <button disabled={!newName.trim()} onclick={create}>Crea in…</button>
         <button onclick={() => (creating = false)}>Annulla</button>
@@ -185,7 +187,6 @@
     padding: 12px;
   }
   .error {
-    color: var(--air);
     margin: 0;
   }
 </style>

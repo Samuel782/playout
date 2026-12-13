@@ -11,6 +11,7 @@ anyhow.workspace = true
 gstreamer.workspace = true
 gstreamer-video.workspace = true
 playout-core.workspace = true
+raw-window-handle.workspace = true
 tracing.workspace = true
 
 [lints]

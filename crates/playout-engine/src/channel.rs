@@ -274,16 +274,6 @@ impl Channel {
         drop(old);
     }
 
-    /// Spegne il canale: toglie le clip e ferma l'uscita. Da chiamare prima di chiudere la
-    /// finestra di uscita, se altri thread tengono ancora una copia del canale.
-    pub fn shutdown(&self) {
-        let mut st = self.inner.lock();
-        let clips = (st.current.take(), st.cued.take());
-        drop(st);
-        drop(clips);
-        let _ = self.inner.output.pipeline.set_state(gst::State::Null);
-    }
-
     /// Volume della clip in onda (1.0 = invariato).
     pub fn set_volume(&self, volume: f64) -> Result<()> {
         self.inner
@@ -380,4 +370,18 @@ fn on_player_msg(inner: &Inner, id: u64, msg: PlayerMsg) {
         // Errore durante l'apertura: `cue` lo restituisce già al chiamante.
         PlayerMsg::Error(message) => tracing::warn!(clip = id, "{message}"),
     }
+}
+
+/// Il valore da passare a [`Channel::set_window_handle`]: l'`NSView*` (macOS) o l'`HWND`
+/// (Windows) di una finestra.
+pub fn native_handle(window: &impl raw_window_handle::HasWindowHandle) -> Result<usize> {
+    use raw_window_handle::RawWindowHandle;
+    let handle = window
+        .window_handle()
+        .map_err(|e| anyhow::anyhow!("handle della finestra: {e}"))?;
+    Ok(match handle.as_raw() {
+        RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as usize,
+        RawWindowHandle::Win32(h) => h.hwnd.get() as usize,
+        other => anyhow::bail!("finestra non supportata: {other:?}"),
+    })
 }

@@ -14,7 +14,6 @@ use playout_engine::{
     AudioDevice, AudioLevels, Channel, ClipOptions, EndAction, Event, Ndi, OutputTarget, Status,
     VideoProbe, VideoWindow,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tao::dpi::LogicalSize;
 use tao::event::{Event as WinEvent, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
@@ -261,7 +260,7 @@ pub fn open(
     let (channel, events) = Channel::new(format, targets)?;
     if let Some(w) = &win {
         // SAFETY: la finestra vive fino alla fine del loop, e il canale viene chiuso prima.
-        unsafe { channel.set_window_handle(native_handle(w)?)? };
+        unsafe { channel.set_window_handle(playout_engine::native_handle(w)?)? };
     }
     channel.start()?;
     let program = Program {
@@ -374,15 +373,6 @@ fn build_window(target: &EventLoopWindowTarget<()>, args: &WindowArgs) -> Result
         window.set_cursor_visible(false);
     }
     Ok(window)
-}
-
-fn native_handle(window: &Window) -> Result<usize> {
-    let handle = window.window_handle().context("handle della finestra")?;
-    Ok(match handle.as_raw() {
-        RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as usize,
-        RawWindowHandle::Win32(h) => h.hwnd.get() as usize,
-        other => bail!("finestra non supportata: {other:?}"),
-    })
 }
 
 enum Flow {

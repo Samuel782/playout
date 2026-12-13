@@ -1,6 +1,7 @@
 // Connessione al server di playout: lo stato arriva dal WebSocket, i comandi partono da qui.
 // Tutte le UI collegate vedono lo stesso stato: qui non si cambia niente in locale.
 
+import { rundown, type Rundown } from "./rundown";
 import type { Command } from "./types/Command";
 import type { Msg } from "./types/Msg";
 import type { Playback } from "./types/Playback";
@@ -20,6 +21,8 @@ const IDLE: Playback = {
 
 class Server {
   project = $state<Project | null>(null);
+  /** Il rundown del progetto, per tutti i componenti: si ricalcola solo quando cambia. */
+  rundown = $derived<Rundown>(rundown(this.project));
   playback = $state<Playback>(IDLE);
   connected = $state(false);
   levels = $state<{ rms: number[]; peak: number[] }>({ rms: [], peak: [] });
@@ -62,7 +65,7 @@ class Server {
       case "ended":
         break;
       case "clip_error":
-        this.notify(`Errore${m.item ? " su " + itemLabel(this.project, m.item) : ""}: ${m.message}`, true);
+        this.notify(`Errore${m.item ? " su " + (this.rundown.byId.get(m.item)?.name ?? m.item) : ""}: ${m.message}`, true);
         break;
       case "levels":
         this.levels = { rms: m.rms, peak: m.peak };
@@ -117,16 +120,6 @@ class Server {
     const pos = pb.position_ms + (running ? now - this.playbackAt : 0);
     return pb.duration_ms != null ? Math.min(pos, pb.duration_ms) : pos;
   }
-}
-
-function itemLabel(project: Project | null, id: string): string {
-  const item = project?.rooms
-    .flatMap((r) => r.sessions)
-    .flatMap((s) => s.panels)
-    .flatMap((p) => p.speakers)
-    .flatMap((s) => s.items)
-    .find((i) => i.id === id);
-  return project?.media.find((m) => m.id === item?.media)?.file ?? id;
 }
 
 export const server = new Server();

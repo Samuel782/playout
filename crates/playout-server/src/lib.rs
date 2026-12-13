@@ -19,9 +19,14 @@ mod ui;
 mod ws;
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::Context;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -84,4 +89,50 @@ impl Server {
             () = stop => Ok(()),
         }
     }
+
+    /// Serve su un thread a parte, con il suo runtime: chi chiama (la finestra di uscita)
+    /// resta libero. Quando `stop` finisce si chiudono anche le connessioni e i comandi in
+    /// corso, poi gira `done`. Dopo il `join` il server non tiene più il canale.
+    pub fn spawn(
+        self,
+        listener: TcpListener,
+        stop: impl Future<Output = ()> + Send + 'static,
+        done: impl FnOnce() + Send + 'static,
+    ) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Runtime::new()
+                .context("avvio di tokio")
+                .and_then(|rt| {
+                    let result = rt.block_on(async {
+                        self.run(tokio::net::TcpListener::from_std(listener)?, stop)
+                            .await
+                    });
+                    rt.shutdown_timeout(Duration::from_secs(2));
+                    Ok(result?)
+                });
+            if let Err(e) = result {
+                tracing::error!("server: {e:#}");
+            }
+            done();
+        })
+    }
+}
+
+/// Apre la porta del server: solo su questo computer o, con `lan`, su tutta la rete.
+/// Prova `tries` porte a partire da `port`.
+pub fn bind(lan: bool, port: u16, tries: u16) -> anyhow::Result<TcpListener> {
+    let ip = if lan {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    let last = port.saturating_add(tries.max(1) - 1);
+    let listener = (port..=last)
+        .find_map(|p| TcpListener::bind(SocketAddr::new(ip, p)).ok())
+        .with_context(|| match last == port {
+            true => format!("porta {port} occupata?"),
+            false => format!("porte {port}–{last} occupate"),
+        })?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }

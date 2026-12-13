@@ -4,10 +4,12 @@
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
   import { uploads } from "./upload.svelte";
-  import { SYMBOL, fmt, items, status } from "./rundown";
+  import { SYMBOL, fmt, issues, status } from "./rundown";
 
   const project = $derived(server.project!);
-  const used = $derived(new Set(items(project).map((i) => i.media)));
+  const used = $derived(
+    new Set(server.rundown.list.flatMap((r) => (r.kind === "item" ? [r.node.media] : []))),
+  );
   let over = $state(false);
 
   function drop(e: DragEvent) {
@@ -50,8 +52,8 @@
         e.dataTransfer!.effectAllowed = "copy";
         e.dataTransfer!.setData("text/plain", m.file);
       }}
-      ondragend={() => ((ui.drag = null), (ui.drop = null))}
-      title={(m.preflight ?? []).map((i) => i.message).join("\n") || "ok"}
+      ondragend={() => ui.endDrag()}
+      title={issues(m)}
     >
       <span class={status(m)}>{SYMBOL[status(m)]}</span>
       <span class="name">{m.file}</span>
