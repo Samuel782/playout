@@ -22,8 +22,10 @@ use playout_core::slides::Slides;
 
 use crate::lock;
 use crate::output::raw_caps;
+use crate::player::no_eos;
 
-/// Pagine tenute pronte dietro e davanti a quella corrente.
+/// Pagine tenute in memoria dietro e davanti a quella corrente. L'ordine in cui si
+/// preparano è in [`Worker::to_prepare`].
 const BEHIND: usize = 2;
 const AHEAD: usize = 3;
 
@@ -70,11 +72,7 @@ impl Deck {
         .map_err(|_| anyhow!("il player non è una pipeline"))?;
         pipeline.set_property("name", producer);
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
-        // Niente EOS verso l'uscita, come per le clip.
-        pipeline
-            .by_name("out")
-            .context("intersink")?
-            .set_property("event-types", gst::Array::new(Vec::<i32>::new()));
+        no_eos(&pipeline.by_name("out").context("intersink")?);
         let src = pipeline.by_name("src").context("appsrc")?;
 
         let shared: Shared = Arc::new((

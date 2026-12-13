@@ -185,45 +185,38 @@ impl Channel {
             looping: o.looping,
         };
         let end_action = o.end_action;
-        let weak = Arc::downgrade(&self.inner);
-        let player = Player::open(
-            path,
-            self.inner.format,
-            o.volume,
-            segment,
-            move |id, msg| {
-                if let Some(inner) = weak.upgrade() {
-                    on_player_msg(&inner, id, msg);
-                }
-            },
-        )?;
-        let event = Event::Cued {
-            path: player.path.clone(),
-            duration: player.timing().duration(),
-        };
-        let old = self.inner.lock().cued.replace(Clip { player, end_action });
-        drop(old);
-        self.inner.emit(event);
+        let player = Player::open(path, self.inner.format, o.volume, segment, self.on_player())?;
+        self.install_cued(player, end_action);
         Ok(())
     }
 
     /// Prepara un deck di slide sulla prima pagina. `path` è il file, per eventi e stato.
     pub fn cue_deck(&self, path: &Path, slides: Box<dyn Slides>) -> Result<()> {
+        let player = Player::open_deck(path, slides, self.inner.format, self.on_player())?;
+        self.install_cued(player, EndAction::Hold);
+        Ok(())
+    }
+
+    /// Porta al canale i messaggi di un player, finché il canale esiste.
+    fn on_player(&self) -> impl Fn(u64, PlayerMsg) + Clone + Send + 'static {
         let weak = Arc::downgrade(&self.inner);
-        let player = Player::open_deck(path, slides, self.inner.format, move |id, msg| {
+        move |id, msg| {
             if let Some(inner) = weak.upgrade() {
                 on_player_msg(&inner, id, msg);
             }
-        })?;
+        }
+    }
+
+    /// Mette `player` fra le clip pronte, al posto di quella di prima.
+    fn install_cued(&self, player: Player, end_action: EndAction) {
         let event = Event::Cued {
             path: player.path.clone(),
-            duration: None,
+            duration: player.timing().duration(),
         };
-        let end_action = EndAction::Hold;
         let old = self.inner.lock().cued.replace(Clip { player, end_action });
+        // Si butta fuori dal lock: chiudere una pipeline può richiedere tempo.
         drop(old);
         self.inner.emit(event);
-        Ok(())
     }
 
     /// Porta le slide in onda alla pagina `page` (da 0). Torna subito: il frame cambia

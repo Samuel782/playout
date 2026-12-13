@@ -216,17 +216,19 @@ pub fn thumbnail(path: &Path, info: &MediaInfo, out: &Path) -> Result<()> {
             )?;
             wait_preroll(&playbin)?;
         }
-        let jpeg = sink.by_name("jpeg").context("fakesink")?;
-        let sample = jpeg
-            .property::<Option<gst::Sample>>("last-sample")
-            .context("nessun frame")?;
-        let buffer = sample.buffer().context("frame vuoto")?;
-        let map = buffer.map_readable()?;
-        std::fs::write(out, map.as_slice())
-            .with_context(|| format!("scrittura di {}", out.display()))
+        save_last_sample(&sink.by_name("jpeg").context("fakesink")?, out)
     })();
     let _ = playbin.set_state(gst::State::Null);
     result
+}
+
+/// Scrive in `out` l'ultimo frame arrivato a un `fakesink`.
+fn save_last_sample(sink: &gst::Element, out: &Path) -> Result<()> {
+    let sample = sink
+        .property::<Option<gst::Sample>>("last-sample")
+        .context("nessun frame")?;
+    let map = sample.buffer().context("frame vuoto")?.map_readable()?;
+    std::fs::write(out, map.as_slice()).with_context(|| format!("scrittura di {}", out.display()))
 }
 
 /// Aspetta che la pipeline in pausa abbia un frame pronto.

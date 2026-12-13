@@ -335,11 +335,15 @@ fn seek_segment(
 fn branch(description: &str) -> Result<gst::Bin> {
     let bin = gst::parse::bin_from_description(description, true)
         .with_context(|| format!("ramo non valido: {description}"))?;
-    // Niente EOS verso l'uscita: alla fine della clip decide il canale (hold o nero).
     if let Some(out) = bin.by_name("out") {
-        out.set_property("event-types", gst::Array::new(Vec::<i32>::new()));
+        no_eos(&out);
     }
     Ok(bin)
+}
+
+/// Niente EOS verso l'uscita: alla fine della clip decide il canale (hold o nero).
+pub(crate) fn no_eos(intersink: &gst::Element) {
+    intersink.set_property("event-types", gst::Array::new(Vec::<i32>::new()));
 }
 
 /// Aggiunge un ramo alla pipeline già avviata e ci collega `pad`.

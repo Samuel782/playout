@@ -170,8 +170,14 @@ pub fn bench(
     // Impronta dell'ultimo frame in uscita: per cronometrare i cambi di slide.
     let frame = Arc::new(AtomicU64::new(0));
     let seen = frame.clone();
+    let watching = Arc::new(AtomicBool::new(false));
+    let watch = watching.clone();
     let mut targets: Vec<Box<dyn OutputTarget>> =
         vec![Box::new(VideoProbe(Arc::new(move |data: &[u8]| {
+            // Solo con le slide: con i video non serve e pesa.
+            if !watch.load(Ordering::Relaxed) {
+                return;
+            }
             let mut h = DefaultHasher::new();
             data.iter().step_by(101).for_each(|b| h.write_u8(*b));
             seen.store(h.finish(), Ordering::Relaxed);
@@ -182,7 +188,9 @@ pub fn bench(
     ch.start()?;
     println!("Uscita {format} → {}", labels.join(", "));
     for file in files {
-        let result = if pdf::is_pdf(file) {
+        let deck = pdf::is_pdf(file);
+        watching.store(deck, Ordering::Relaxed);
+        let result = if deck {
             bench_slides(&ch, &frame, file)
         } else {
             bench_one(&ch, &events, file)
@@ -204,63 +212,56 @@ fn bench_slides(ch: &Channel, frame: &AtomicU64, file: &Path) -> Result<()> {
     std::thread::sleep(Duration::from_secs(1));
     let (_, pages) = ch.status().slide.context("non sono slide")?;
 
-    // `pace`: il tempo fra un comando e l'altro, in cui si preparano le pagine vicine.
-    let turn = |go: &dyn Fn() -> Result<()>, pace: u64| -> Result<Option<Duration>> {
-        std::thread::sleep(Duration::from_millis(pace));
-        let before = frame.load(Ordering::Relaxed);
-        let start = Instant::now();
-        go()?;
-        while frame.load(Ordering::Relaxed) == before {
-            if start.elapsed() > Duration::from_secs(3) {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        Ok(Some(start.elapsed()))
-    };
-    let report = |name: &str, times: Vec<Option<Duration>>| {
-        let done: Vec<u128> = times.iter().flatten().map(|d| d.as_millis()).collect();
-        println!(
-            "  {name:<8} {:>3} cambi   media {:>4} ms   max {:>4} ms   senza cambio {}",
-            times.len(),
-            done.iter().sum::<u128>() / done.len().max(1) as u128,
-            done.iter().max().copied().unwrap_or(0),
-            times.len() - done.len(),
-        );
-    };
     println!(
         "{:<24} {pages} pagine, prima pagina pronta in {open_ms} ms",
         file_name(file)
     );
-    let mut times = Vec::new();
-    for _ in 1..pages {
-        times.push(turn(&|| ch.turn(1), 400)?);
-    }
-    report("avanti", times);
-    let mut times = Vec::new();
-    for _ in 1..pages.min(20) {
-        times.push(turn(&|| ch.turn(-1), 400)?);
-    }
-    report("indietro", times);
+    // Fa `count` cambi e stampa i tempi. `pace`: il tempo fra un comando e l'altro, in cui
+    // si preparano le pagine vicine.
+    let measure = |name: &str, count: usize, pace: u64, go: &dyn Fn(usize) -> Result<()>| {
+        let mut done = Vec::new();
+        for i in 0..count {
+            std::thread::sleep(Duration::from_millis(pace));
+            let before = frame.load(Ordering::Relaxed);
+            let start = Instant::now();
+            go(i)?;
+            while start.elapsed() <= Duration::from_secs(3) {
+                if frame.load(Ordering::Relaxed) != before {
+                    done.push(start.elapsed().as_millis());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        println!(
+            "  {name:<8} {count:>3} cambi   media {:>4} ms   max {:>4} ms   senza cambio {}",
+            done.iter().sum::<u128>() / done.len().max(1) as u128,
+            done.iter().max().copied().unwrap_or(0),
+            count - done.len(),
+        );
+        anyhow::Ok(())
+    };
+    measure("avanti", pages.saturating_sub(1), 400, &|_| ch.turn(1))?;
+    measure("indietro", pages.min(20).saturating_sub(1), 400, &|_| {
+        ch.turn(-1)
+    })?;
     // Chi preme in fretta arriva mentre si disegna ancora la pagina vicina.
     ch.page(0)?;
-    let mut times = Vec::new();
-    for _ in 1..pages.min(30) {
-        times.push(turn(&|| ch.turn(1), 100)?);
-    }
-    report("veloci", times);
+    measure("veloci", pages.min(30).saturating_sub(1), 100, &|_| {
+        ch.turn(1)
+    })?;
     if pages > 10 {
-        let mut times = Vec::new();
-        for i in 0..20 {
-            // Salti lontani, fuori dalle pagine già pronte.
-            let page = (i * (pages / 2 + 1) + 3) % pages;
-            times.push(turn(&|| ch.page(page), 400)?);
-        }
-        report("salti", times);
+        // Salti lontani, fuori dalle pagine già pronte.
+        measure("salti", 20, 400, &|i| {
+            ch.page((i * (pages / 2 + 1) + 3) % pages)
+        })?;
     }
-    let dropped: u64 = ch.sink_stats().iter().map(|(_, s)| s.dropped).sum();
-    println!("  uscite scartati {dropped}");
+    println!("  uscite scartati {}", dropped(ch));
     Ok(())
+}
+
+fn dropped(ch: &Channel) -> u64 {
+    ch.sink_stats().iter().map(|(_, s)| s.dropped).sum()
 }
 
 /// Prepara un file: i PDF come slide, il resto come clip.
@@ -295,7 +296,6 @@ fn bench_one(ch: &Channel, events: &Receiver<Event>, file: &Path) -> Result<()> 
         }
     };
     let p = ch.program_stats();
-    let dropped: u64 = ch.sink_stats().iter().map(|(_, s)| s.dropped).sum();
     println!(
         "{:<24} {:>6.1} fps clip   buco max {:>4} ms   tempo {:>5.2}s / {}   uscite scartati {}",
         file_name(file),
@@ -303,7 +303,7 @@ fn bench_one(ch: &Channel, events: &Receiver<Event>, file: &Path) -> Result<()> 
         p.max_gap.as_millis(),
         elapsed.as_secs_f64(),
         duration.map_or("-".into(), |d| format!("{:.2}s", d.as_secs_f64())),
-        dropped,
+        dropped(ch),
     );
     Ok(())
 }

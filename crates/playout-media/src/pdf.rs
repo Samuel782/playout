@@ -15,6 +15,7 @@ use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, Rect};
 use hayro::vello_cpu::color::palette::css::{BLACK, WHITE};
+use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
 use playout_core::config::OutputFormat;
@@ -124,12 +125,18 @@ impl Slides for PdfDeck {
     }
 
     fn render(&mut self, index: usize, width: u32, height: u32) -> Result<Vec<u8>> {
-        guard(|| self.draw(index, width, height))
+        guard(|| self.draw(&RenderCache::new(), index, width, height))
     }
 }
 
 impl PdfDeck {
-    fn draw(&self, index: usize, width: u32, height: u32) -> Result<Vec<u8>> {
+    fn draw<'a>(
+        &'a self,
+        cache: &RenderCache<'a>,
+        index: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
         let (pw, ph) = self.size(index)?;
         let page = &self.pdf.pages()[index];
         let (w, h) = (u16::try_from(width)?, u16::try_from(height)?);
@@ -146,7 +153,7 @@ impl PdfDeck {
             * page.initial_transform(true).to_kurbo();
         render_into(
             page,
-            &RenderCache::new(),
+            cache,
             &self.settings,
             &RenderSettings::default(),
             &mut ctx,
@@ -162,7 +169,8 @@ impl PdfDeck {
                 ..Default::default()
             },
         );
-        Ok(pixmap.data_as_u8_slice().to_vec())
+        // La pagina è opaca: premoltiplicata o no è uguale.
+        Ok(pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied))
     }
 }
 
@@ -175,7 +183,7 @@ pub(crate) fn analyze(path: &Path, thumb: &Path, format: &OutputFormat, media: &
 }
 
 fn check(path: &Path, thumb: &Path, format: &OutputFormat, media: &mut Media) -> Result<()> {
-    let mut deck = PdfDeck::open(path)?;
+    let deck = PdfDeck::open(path)?;
     let (pw, ph) = deck.size(0)?;
     let info = MediaInfo {
         kind: MediaKind::Pdf,
@@ -195,11 +203,13 @@ fn check(path: &Path, thumb: &Path, format: &OutputFormat, media: &mut Media) ->
     media.preflight = preflight::check(&info, format);
     media.info = Some(info);
 
+    // Qui la cache si condivide fra le pagine e si butta alla fine.
+    let cache = RenderCache::new();
     for page in 0..deck.pages() {
         let drawn = deck.size(page).and_then(|(pw, ph)| {
             let height =
                 ((THUMB_WIDTH as f32 * ph / pw).round() as u32).clamp(2, 4 * THUMB_WIDTH) & !1;
-            let rgba = deck.render(page, THUMB_WIDTH, height)?;
+            let rgba = guard(|| deck.draw(&cache, page, THUMB_WIDTH, height))?;
             if page == 0 {
                 write_jpeg(rgba, THUMB_WIDTH, height, thumb)?;
             }
@@ -236,14 +246,7 @@ fn write_jpeg(rgba: Vec<u8>, width: u32, height: u32, out: &Path) -> Result<()> 
             bail!("miniatura rifiutata: {flow:?}");
         }
         crate::wait_preroll(pipeline.upcast_ref())?;
-        let sample = pipeline
-            .by_name("jpeg")
-            .context("fakesink")?
-            .property::<Option<gst::Sample>>("last-sample")
-            .context("nessun frame")?;
-        let map = sample.buffer().context("frame vuoto")?.map_readable()?;
-        std::fs::write(out, map.as_slice())
-            .with_context(|| format!("scrittura di {}", out.display()))
+        crate::save_last_sample(&pipeline.by_name("jpeg").context("fakesink")?, out)
     })();
     let _ = pipeline.set_state(gst::State::Null);
     result
