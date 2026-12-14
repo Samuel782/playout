@@ -30,16 +30,16 @@
       <button disabled={page >= pages} onclick={() => server.run({ cmd: "turn", delta: 1 })}><kbd>→</kbd> ▶</button>
     </header>
     <div class="grid" bind:this={grid}>
-      {#each Array.from({ length: pages }, (_, i) => i) as i (`${media.id}/${i}`)}
+      {#each Array.from({ length: pages }, (_, i) => i + 1) as n (`${media.id}/${n}`)}
         <button
-          class:current={i + 1 === page}
-          aria-label={`slide ${i + 1}`}
-          aria-current={i + 1 === page}
-          onclick={() => server.run({ cmd: "page", page: i + 1 })}
+          class:current={n === page}
+          aria-label={`slide ${n}`}
+          aria-current={n === page}
+          onclick={() => server.run({ cmd: "page", page: n })}
         >
           <!-- Senza miniatura (progetto da riverificare) resta il numero. -->
-          <img src={`/pages/${media.id}/${i + 1}.jpg`} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = "hidden")} />
-          <span>{i + 1}</span>
+          <img src={`/pages/${media.id}/${n}.jpg`} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = "hidden")} />
+          <span>{n}</span>
         </button>
       {/each}
     </div>
@@ -58,10 +58,6 @@
   }
   header button {
     padding: 8px;
-  }
-  kbd {
-    font: 10px ui-monospace, monospace;
-    opacity: 0.6;
   }
   .grid {
     display: grid;

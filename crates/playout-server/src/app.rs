@@ -215,8 +215,7 @@ impl App {
                 })?;
                 if let Some(media) = removed {
                     let _ = std::fs::remove_file(project::media_path(&self.dir, &media));
-                    let _ = std::fs::remove_file(project::thumb_path(&self.dir, &media.id));
-                    let _ = std::fs::remove_dir_all(project::pages_dir(&self.dir, &media.id));
+                    project::remove_thumbs(&self.dir, &media.id);
                 }
                 Ok(None)
             }

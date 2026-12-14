@@ -218,27 +218,30 @@ fn check(
 
     // Le miniature hanno le proporzioni dell'uscita, con le bande come in onda.
     let width = THUMB_WIDTH;
-    let height = (THUMB_WIDTH * format.height / format.width.max(1)).max(2) & !1;
+    let height = crate::thumb_height(format.width, format.height);
     // Qui la cache si condivide fra le pagine e si butta alla fine.
     let cache = RenderCache::new();
-    let mut frames = Vec::with_capacity(deck.pages());
     let mut first_ok = false;
-    for page in 0..deck.pages() {
+    // Una pagina alla volta: in memoria non c'è mai tutto il deck.
+    let mut frames = (0..deck.pages()).map(|page| {
         match guard(|| deck.draw(&cache, page, width, height)) {
             Ok(rgba) => {
                 first_ok |= page == 0;
-                frames.push(rgba);
+                rgba
             }
             Err(e) => {
                 media
                     .preflight
                     .error(format!("pagina {} non si disegna: {e:#}", page + 1));
                 // Un nero al suo posto: i numeri dei file restano quelli delle pagine.
-                frames.push(vec![0; width as usize * height as usize * 4]);
+                vec![0; width as usize * height as usize * 4]
             }
         }
-    }
-    let written = write_jpegs(frames, width, height, pages).and_then(|()| {
+    });
+    let written = write_jpegs(&mut frames, width, height, pages);
+    // Anche se la scrittura si ferma, le pagine si disegnano tutte: è il loro controllo.
+    frames.for_each(drop);
+    let written = written.and_then(|()| {
         if first_ok {
             std::fs::copy(pages.join("1.jpg"), thumb).context("miniatura")?;
         }
@@ -256,7 +259,12 @@ fn check(
 }
 
 /// Scrive i frame RGBA in `dir` come `1.jpg`, `2.jpg`, …
-fn write_jpegs(frames: Vec<Vec<u8>>, width: u32, height: u32, dir: &Path) -> Result<()> {
+fn write_jpegs(
+    frames: &mut dyn Iterator<Item = Vec<u8>>,
+    width: u32,
+    height: u32,
+    dir: &Path,
+) -> Result<()> {
     gst::init()?;
     std::fs::create_dir_all(dir).with_context(|| format!("cartella {}", dir.display()))?;
     let pipeline = gst::parse::launch(&format!(
@@ -276,6 +284,7 @@ fn write_jpegs(frames: Vec<Vec<u8>>, width: u32, height: u32, dir: &Path) -> Res
         files.set_property("location", format!("{folder}/%d.jpg"));
         let src = pipeline.by_name("src").context("appsrc")?;
         pipeline.set_state(gst::State::Playing)?;
+        // Ogni frame si codifica mentre si disegna il successivo.
         for rgba in frames {
             let flow: gst::FlowReturn =
                 src.emit_by_name("push-buffer", &[&gst::Buffer::from_slice(rgba)]);
@@ -284,18 +293,7 @@ fn write_jpegs(frames: Vec<Vec<u8>>, width: u32, height: u32, dir: &Path) -> Res
             }
         }
         let _: gst::FlowReturn = src.emit_by_name("end-of-stream", &[]);
-        let msg = pipeline
-            .bus()
-            .context("bus")?
-            .timed_pop_filtered(
-                crate::TIMEOUT,
-                &[gst::MessageType::Eos, gst::MessageType::Error],
-            )
-            .context("le miniature non finiscono")?;
-        match msg.view() {
-            gst::MessageView::Error(e) => bail!("{}", e.error()),
-            _ => Ok(()),
-        }
+        crate::wait_for(pipeline.upcast_ref(), gst::MessageType::Eos)
     })();
     let _ = pipeline.set_state(gst::State::Null);
     result

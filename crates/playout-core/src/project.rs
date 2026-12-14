@@ -635,6 +635,12 @@ pub fn pages_dir(dir: &Path, media_id: &str) -> PathBuf {
     dir.join(THUMBS_DIR).join(media_id)
 }
 
+/// Toglie le miniature di un media: la sua e quelle delle pagine.
+pub fn remove_thumbs(dir: &Path, media_id: &str) {
+    let _ = std::fs::remove_file(thumb_path(dir, media_id));
+    let _ = std::fs::remove_dir_all(pages_dir(dir, media_id));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

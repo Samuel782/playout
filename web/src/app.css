@@ -42,6 +42,10 @@ button:disabled {
   opacity: 0.45;
   cursor: default;
 }
+kbd {
+  font: 400 10px ui-monospace, monospace;
+  opacity: 0.6;
+}
 input,
 select {
   font: inherit;

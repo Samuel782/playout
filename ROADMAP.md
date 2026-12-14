@@ -286,7 +286,8 @@ slide è ridotto, non sparito (vedi sotto).
   Il disegno da solo, su 80 foto diverse, resta fermo a ~200 MB: non c'è una cache che
   cresce con il deck.
 - *Da sapere (memoria):* il deck in onda e quello pronto hanno ognuno il suo thread e le sue
-  pagine.
+  pagine. Anche l'import pesa: ~1,5 GB con 80 pagine di prova (0,4 GB con 12),
+  probabilmente per la cache di disegno condivisa fra le pagine. Da guardare.
 - *Aperti:* prova con deck esportati da PowerPoint, Canva e Google Slides; Windows; la
   memoria si può ridurre.
 - *Ritardo fra comando e uscita (ridotto il 14/12/2026):* cambio di slide in uscita, prima →

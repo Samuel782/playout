@@ -77,19 +77,20 @@
     {/if}
   </div>
 </div>
-<div
-  class="bar"
-  hidden={!!pb.slide}
-  role="slider"
-  tabindex="-1"
-  aria-label="posizione"
-  aria-valuenow={pos ?? 0}
-  onclick={seek}
-  onkeydown={() => {}}
-  title="Clic per saltare"
->
-  <div style:width={dur ? `${(100 * (pos ?? 0)) / dur}%` : "0"}></div>
-</div>
+{#if !pb.slide}
+  <div
+    class="bar"
+    role="slider"
+    tabindex="-1"
+    aria-label="posizione"
+    aria-valuenow={pos ?? 0}
+    onclick={seek}
+    onkeydown={() => {}}
+    title="Clic per saltare"
+  >
+    <div style:width={dur ? `${(100 * (pos ?? 0)) / dur}%` : "0"}></div>
+  </div>
+{/if}
 
 <style>
   .monitors {
@@ -185,9 +186,6 @@
     overflow: hidden;
     margin-top: 6px;
     cursor: pointer;
-  }
-  .bar[hidden] {
-    display: none;
   }
   .bar div {
     height: 100%;

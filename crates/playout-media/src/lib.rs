@@ -92,8 +92,7 @@ pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
     let thumb = project::thumb_path(dir, &media.id);
     let pages = project::pages_dir(dir, &media.id);
     // Una miniatura vecchia non deve far credere che il file si decodifichi ancora.
-    let _ = std::fs::remove_file(&thumb);
-    let _ = std::fs::remove_dir_all(&pages);
+    project::remove_thumbs(dir, &media.id);
     media.info = None;
     media.preflight = Preflight::default();
     if pdf::is_pdf(&path) {
@@ -194,7 +193,7 @@ fn describe(stream: &pbutils::DiscovererStreamInfo) -> Option<String> {
 pub fn thumbnail(path: &Path, info: &MediaInfo, out: &Path) -> Result<()> {
     gst::init()?;
     let video = info.video.as_ref().context("nessuna traccia video")?;
-    let height = (THUMB_WIDTH * video.height / video.width.max(1)).max(2) & !1;
+    let height = thumb_height(video.width, video.height);
     let sink = gst::parse::bin_from_description(
         &format!(
             "videoconvert ! videoscale \
@@ -224,6 +223,11 @@ pub fn thumbnail(path: &Path, info: &MediaInfo, out: &Path) -> Result<()> {
     result
 }
 
+/// Altezza di una miniatura con le proporzioni `width`×`height`: pari, per il JPEG.
+fn thumb_height(width: u32, height: u32) -> u32 {
+    (THUMB_WIDTH * height / width.max(1)).max(2) & !1
+}
+
 /// Scrive in `out` l'ultimo frame arrivato a un `fakesink`.
 fn save_last_sample(sink: &gst::Element, out: &Path) -> Result<()> {
     let sample = sink
@@ -235,12 +239,14 @@ fn save_last_sample(sink: &gst::Element, out: &Path) -> Result<()> {
 
 /// Aspetta che la pipeline in pausa abbia un frame pronto.
 fn wait_preroll(pipeline: &gst::Element) -> Result<()> {
+    wait_for(pipeline, gst::MessageType::AsyncDone)
+}
+
+/// Aspetta il messaggio `done` sul bus, o il primo errore.
+fn wait_for(pipeline: &gst::Element, done: gst::MessageType) -> Result<()> {
     let bus = pipeline.bus().context("bus")?;
     let msg = bus
-        .timed_pop_filtered(
-            TIMEOUT,
-            &[gst::MessageType::AsyncDone, gst::MessageType::Error],
-        )
+        .timed_pop_filtered(TIMEOUT, &[done, gst::MessageType::Error])
         .context("tempo scaduto")?;
     match msg.view() {
         gst::MessageView::Error(e) => Err(anyhow!("{}", e.error())),

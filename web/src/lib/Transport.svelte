@@ -58,11 +58,6 @@
   .stop {
     border-color: var(--air);
   }
-  kbd {
-    font: 10px ui-monospace, monospace;
-    opacity: 0.6;
-    font-weight: 400;
-  }
   .auto {
     grid-column: 1 / -1;
     display: flex;
