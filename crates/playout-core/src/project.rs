@@ -630,6 +630,11 @@ pub fn thumb_path(dir: &Path, media_id: &str) -> PathBuf {
     dir.join(THUMBS_DIR).join(format!("{media_id}.jpg"))
 }
 
+/// Cartella con le miniature delle pagine di un deck: `<n>.jpg`, da 1.
+pub fn pages_dir(dir: &Path, media_id: &str) -> PathBuf {
+    dir.join(THUMBS_DIR).join(media_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

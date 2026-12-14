@@ -5,7 +5,7 @@
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
   import { uploads } from "./upload.svelte";
-  import { CHILD, KIND_NAME, SYMBOL, fmt, issues, itemDuration, status, type Kind, type Row } from "./rundown";
+  import { CHILD, KIND_NAME, SYMBOL, issues, itemDuration, lengthLabel, status, type Kind, type Row } from "./rundown";
   import type { Command } from "./types/Command";
 
   const list = $derived(server.rundown.list);
@@ -158,7 +158,7 @@
           {#if it.end_action === "black"}<span title="nero alla fine">■</span>{/if}
           {#if it.volume !== 1}<span title="volume">{Math.round(it.volume * 100)}%</span>{/if}
         </span>
-        <span class="dur">{m?.info?.kind === "image" ? "img" : fmt(itemDuration(it, m))}</span>
+        <span class="dur">{lengthLabel(m, itemDuration(it, m))}</span>
         {#if pb.on_air === r.id}<span class="badge air">ONAIR</span>{/if}
         {#if pb.cued === r.id}<span class="badge cue">PRONTO</span>{/if}
       {:else}

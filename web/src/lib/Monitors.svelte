@@ -68,12 +68,18 @@
     <span class="big">{fmt(pb.on_air ? pos : null, true)}</span>
   </div>
   <div class="t right">
-    <span class="lbl">RIMANENTE</span>
-    <span class="big">{left != null ? "-" + fmt(Math.max(0, left), true) : "–:––"}</span>
+    {#if pb.slide}
+      <span class="lbl">SLIDE</span>
+      <span class="big">{pb.slide.page} / {pb.slide.pages}</span>
+    {:else}
+      <span class="lbl">RIMANENTE</span>
+      <span class="big">{left != null ? "-" + fmt(Math.max(0, left), true) : "–:––"}</span>
+    {/if}
   </div>
 </div>
 <div
   class="bar"
+  hidden={!!pb.slide}
   role="slider"
   tabindex="-1"
   aria-label="posizione"
@@ -179,6 +185,9 @@
     overflow: hidden;
     margin-top: 6px;
     cursor: pointer;
+  }
+  .bar[hidden] {
+    display: none;
   }
   .bar div {
     height: 100%;

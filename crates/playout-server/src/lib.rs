@@ -4,6 +4,7 @@
 //! - `GET /ws`: WebSocket per comandi ed eventi (vedi [`protocol`]).
 //! - `POST /media?name=…`: upload di un media nella libreria.
 //! - `GET /thumbs/<id>.jpg`: miniatura di un media.
+//! - `GET /pages/<id>/<n>.jpg`: miniatura di una pagina di un deck.
 //! - `GET /program.mjpg`, `GET /program.jpg`: anteprima del program (vedi [`Preview`]).
 //! - `GET /`: UI operatore (da `web/`, incorporata se compilata); `GET /debug`: pagina di
 //!   prova minima.
@@ -67,6 +68,7 @@ impl Server {
             .route("/debug", get(|| async { Html(include_str!("debug.html")) }))
             .route("/ws", get(ws::upgrade))
             .route("/thumbs/{file}", get(http::thumb))
+            .route("/pages/{id}/{file}", get(http::page))
             .route("/program.jpg", get(preview::jpeg))
             .route("/program.mjpg", get(preview::mjpeg))
             .route(

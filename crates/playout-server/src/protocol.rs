@@ -41,6 +41,14 @@ pub enum Command {
     },
     Black,
     Stop,
+    /// Slide in onda: avanti (`delta` > 0) o indietro; al primo e all'ultimo resta lì.
+    Turn {
+        delta: i32,
+    },
+    /// Slide in onda: va alla pagina `page`, da 1.
+    Page {
+        page: u32,
+    },
     /// Volume della clip in onda (1 = invariato, massimo 4).
     Volume {
         volume: f64,
@@ -120,6 +128,21 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// I cambi di pagina non aspettano i comandi in coda (vedi `ws`).
+    pub(crate) fn is_slide(&self) -> bool {
+        matches!(self, Command::Turn { .. } | Command::Page { .. })
+    }
+}
+
+/// Pagina delle slide in onda, da 1.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct Slide {
+    pub page: u32,
+    pub pages: u32,
+}
+
 /// Stato della riproduzione.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
 #[ts(export)]
@@ -134,6 +157,8 @@ pub struct Playback {
     pub duration_ms: Option<u64>,
     pub paused: bool,
     pub black: bool,
+    /// Le slide in onda, se quello in onda è un deck.
+    pub slide: Option<Slide>,
     /// A fine clip si prepara da solo il contributo successivo.
     pub auto_next: bool,
 }
@@ -189,5 +214,20 @@ impl Msg<'_> {
         serde_json::to_string(self)
             .expect("i messaggi si serializzano sempre")
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comandi_delle_slide() {
+        let read = |json| serde_json::from_str::<Request>(json).unwrap().command;
+        let turn = read(r#"{"cmd":"turn","delta":-1}"#);
+        assert!(matches!(turn, Command::Turn { delta: -1 }) && turn.is_slide());
+        let page = read(r#"{"id":3,"cmd":"page","page":7}"#);
+        assert!(matches!(page, Command::Page { page: 7 }) && page.is_slide());
+        assert!(!read(r#"{"cmd":"next"}"#).is_slide());
     }
 }

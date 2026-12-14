@@ -174,15 +174,28 @@ impl PdfDeck {
     }
 }
 
-/// Riempie info e preflight di un deck e ne fa la miniatura (pagina 1). Disegna in piccolo
-/// tutte le pagine, per trovare i problemi prima di andare in onda.
-pub(crate) fn analyze(path: &Path, thumb: &Path, format: &OutputFormat, media: &mut Media) {
-    if let Err(e) = guard(|| check(path, thumb, format, media)) {
+/// Riempie info e preflight di un deck e ne fa le miniature: quella del media (pagina 1) e
+/// una per pagina in `pages`. Disegnare in piccolo tutte le pagine trova i problemi prima
+/// di andare in onda.
+pub(crate) fn analyze(
+    path: &Path,
+    thumb: &Path,
+    pages: &Path,
+    format: &OutputFormat,
+    media: &mut Media,
+) {
+    if let Err(e) = guard(|| check(path, thumb, pages, format, media)) {
         media.preflight.error(format!("non si legge: {e:#}"));
     }
 }
 
-fn check(path: &Path, thumb: &Path, format: &OutputFormat, media: &mut Media) -> Result<()> {
+fn check(
+    path: &Path,
+    thumb: &Path,
+    pages: &Path,
+    format: &OutputFormat,
+    media: &mut Media,
+) -> Result<()> {
     let deck = PdfDeck::open(path)?;
     let (pw, ph) = deck.size(0)?;
     let info = MediaInfo {
@@ -203,23 +216,36 @@ fn check(path: &Path, thumb: &Path, format: &OutputFormat, media: &mut Media) ->
     media.preflight = preflight::check(&info, format);
     media.info = Some(info);
 
+    // Le miniature hanno le proporzioni dell'uscita, con le bande come in onda.
+    let width = THUMB_WIDTH;
+    let height = (THUMB_WIDTH * format.height / format.width.max(1)).max(2) & !1;
     // Qui la cache si condivide fra le pagine e si butta alla fine.
     let cache = RenderCache::new();
+    let mut frames = Vec::with_capacity(deck.pages());
+    let mut first_ok = false;
     for page in 0..deck.pages() {
-        let drawn = deck.size(page).and_then(|(pw, ph)| {
-            let height =
-                ((THUMB_WIDTH as f32 * ph / pw).round() as u32).clamp(2, 4 * THUMB_WIDTH) & !1;
-            let rgba = guard(|| deck.draw(&cache, page, THUMB_WIDTH, height))?;
-            if page == 0 {
-                write_jpeg(rgba, THUMB_WIDTH, height, thumb)?;
+        match guard(|| deck.draw(&cache, page, width, height)) {
+            Ok(rgba) => {
+                first_ok |= page == 0;
+                frames.push(rgba);
             }
-            Ok(())
-        });
-        if let Err(e) = drawn {
-            media
-                .preflight
-                .error(format!("pagina {} non si disegna: {e:#}", page + 1));
+            Err(e) => {
+                media
+                    .preflight
+                    .error(format!("pagina {} non si disegna: {e:#}", page + 1));
+                // Un nero al suo posto: i numeri dei file restano quelli delle pagine.
+                frames.push(vec![0; width as usize * height as usize * 4]);
+            }
         }
+    }
+    let written = write_jpegs(frames, width, height, pages).and_then(|()| {
+        if first_ok {
+            std::fs::copy(pages.join("1.jpg"), thumb).context("miniatura")?;
+        }
+        Ok(())
+    });
+    if let Err(e) = written {
+        media.preflight.warn(format!("miniature non create: {e:#}"));
     }
     for problem in deck.problems() {
         media
@@ -229,24 +255,47 @@ fn check(path: &Path, thumb: &Path, format: &OutputFormat, media: &mut Media) ->
     Ok(())
 }
 
-fn write_jpeg(rgba: Vec<u8>, width: u32, height: u32, out: &Path) -> Result<()> {
+/// Scrive i frame RGBA in `dir` come `1.jpg`, `2.jpg`, …
+fn write_jpegs(frames: Vec<Vec<u8>>, width: u32, height: u32, dir: &Path) -> Result<()> {
     gst::init()?;
+    std::fs::create_dir_all(dir).with_context(|| format!("cartella {}", dir.display()))?;
     let pipeline = gst::parse::launch(&format!(
         "appsrc name=src format=time caps=video/x-raw,format=RGBA,width={width},height={height},framerate=1/1 \
-         ! videoconvert ! jpegenc ! fakesink name=jpeg enable-last-sample=true"
+         ! videoconvert ! jpegenc ! multifilesink name=files index=1"
     ))?
     .downcast::<gst::Pipeline>()
     .map_err(|_| anyhow::anyhow!("non è una pipeline"))?;
     let result = (|| {
+        // `location` è un formato printf: i `%` del percorso vanno raddoppiati. Come
+        // proprietà, non nel testo della pipeline, per le `\` di Windows.
+        let folder = dir
+            .to_str()
+            .context("percorso non valido")?
+            .replace('%', "%%");
+        let files = pipeline.by_name("files").context("multifilesink")?;
+        files.set_property("location", format!("{folder}/%d.jpg"));
         let src = pipeline.by_name("src").context("appsrc")?;
-        pipeline.set_state(gst::State::Paused)?;
-        let flow: gst::FlowReturn =
-            src.emit_by_name("push-buffer", &[&gst::Buffer::from_slice(rgba)]);
-        if flow != gst::FlowReturn::Ok {
-            bail!("miniatura rifiutata: {flow:?}");
+        pipeline.set_state(gst::State::Playing)?;
+        for rgba in frames {
+            let flow: gst::FlowReturn =
+                src.emit_by_name("push-buffer", &[&gst::Buffer::from_slice(rgba)]);
+            if flow != gst::FlowReturn::Ok {
+                bail!("miniatura rifiutata: {flow:?}");
+            }
         }
-        crate::wait_preroll(pipeline.upcast_ref())?;
-        crate::save_last_sample(&pipeline.by_name("jpeg").context("fakesink")?, out)
+        let _: gst::FlowReturn = src.emit_by_name("end-of-stream", &[]);
+        let msg = pipeline
+            .bus()
+            .context("bus")?
+            .timed_pop_filtered(
+                crate::TIMEOUT,
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .context("le miniature non finiscono")?;
+        match msg.view() {
+            gst::MessageView::Error(e) => bail!("{}", e.error()),
+            _ => Ok(()),
+        }
     })();
     let _ = pipeline.set_state(gst::State::Null);
     result

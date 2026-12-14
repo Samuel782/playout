@@ -15,7 +15,7 @@ use playout_media::pdf::PdfDeck;
 use tokio::sync::broadcast;
 
 use crate::Preview;
-use crate::protocol::{Command, Msg, Playback};
+use crate::protocol::{Command, Msg, Playback, Slide};
 
 /// Ogni quanto si aggiorna la posizione della clip in onda.
 const TICK: Duration = Duration::from_millis(250);
@@ -117,6 +117,10 @@ impl App {
                 self.state().playback.on_air = None;
                 Ok(())
             }),
+            Command::Turn { delta } => self.slides(|| ch.turn(delta.into())),
+            Command::Page { page } => self.slides(|| {
+                ch.page(page.checked_sub(1).context("le pagine partono da 1")? as usize)
+            }),
             Command::Volume { volume } => self.play(|| {
                 if !(0.0..=4.0).contains(&volume) {
                     bail!("volume fra 0 e 4");
@@ -212,6 +216,7 @@ impl App {
                 if let Some(media) = removed {
                     let _ = std::fs::remove_file(project::media_path(&self.dir, &media));
                     let _ = std::fs::remove_file(project::thumb_path(&self.dir, &media.id));
+                    let _ = std::fs::remove_dir_all(project::pages_dir(&self.dir, &media.id));
                 }
                 Ok(None)
             }
@@ -255,6 +260,28 @@ impl App {
         let result = f();
         self.refresh_playback();
         result.map(|()| None)
+    }
+
+    /// Cambio di pagina: senza il lock dei comandi, così un cue lento non ferma le slide
+    /// in onda. Lo stato esce subito.
+    fn slides(&self, f: impl FnOnce() -> Result<()>) -> Result<Option<Id>> {
+        f()?;
+        let mut st = self.state();
+        let slide = self.slide();
+        if st.playback.slide != slide {
+            st.playback.slide = slide;
+            self.publish(&Msg::Playback(&st.playback));
+        }
+        Ok(None)
+    }
+
+    /// Le slide in onda. Va letta con il lock di `state`, così non esce un valore vecchio
+    /// dopo uno nuovo.
+    fn slide(&self) -> Option<Slide> {
+        self.channel.slide().map(|(page, pages)| Slide {
+            page: page as u32 + 1,
+            pages: pages as u32,
+        })
     }
 
     fn cue(&self, item: &str) -> Result<()> {
@@ -305,6 +332,7 @@ impl App {
             duration_ms: status.duration.map(ms),
             paused: status.paused,
             black: status.black,
+            slide: self.slide(),
             auto_next: old.auto_next,
         };
         if new != *old {

@@ -335,6 +335,12 @@ impl Channel {
         self.inner.lock().cued.is_some()
     }
 
+    /// Pagina (da 0) e numero di pagine delle slide in onda. A differenza di
+    /// [`Channel::status`] non interroga la pipeline.
+    pub fn slide(&self) -> Option<(usize, usize)> {
+        self.inner.lock().slide()
+    }
+
     pub fn status(&self) -> Status {
         let st = self.inner.lock();
         let timing = st.current.as_ref().map(|c| c.player.timing().clone());
@@ -343,7 +349,7 @@ impl Channel {
             cued: st.cued.as_ref().map(|c| c.player.path.clone()),
             paused: st.paused,
             black: st.black,
-            slide: st.deck().ok().map(|d| (d.page(), d.pages())),
+            slide: st.slide(),
             ..Status::default()
         };
         drop(st);
@@ -371,6 +377,10 @@ impl State {
     fn deck(&self) -> Result<&Deck> {
         let clip = self.current.as_ref().context("nessuna clip in onda")?;
         clip.player.deck().context("in onda non ci sono slide")
+    }
+
+    fn slide(&self) -> Option<(usize, usize)> {
+        self.deck().ok().map(|d| (d.page(), d.pages()))
     }
 }
 

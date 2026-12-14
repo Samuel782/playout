@@ -13,6 +13,7 @@
   const speaker = $derived(row?.kind === "speaker" ? row.node : undefined);
   const it = $derived(row?.kind === "item" ? row.node : undefined);
   const m = $derived(row?.kind === "item" ? row.media : undefined);
+  const deck = $derived(m?.info?.kind === "pdf");
 
   const text = (v: string) => (v.trim() ? v.trim() : null);
 
@@ -108,7 +109,7 @@
         <span class={status(m)}>{SYMBOL[status(m)]}</span>
         {m?.file ?? it.media}
       </p>
-      {#if m?.info?.kind !== "image"}
+      {#if m?.info?.kind !== "image" && !deck}
         <div class="two">
           <label>
             Inizio
@@ -146,24 +147,31 @@
           />
         </label>
       {/if}
-      <label>
-        Alla fine
-        <select
-          value={it.end_action}
-          onchange={(e) => setItem(it, { end_action: e.currentTarget.value as Item["end_action"] })}
-        >
-          <option value="hold">resta l'ultimo frame</option>
-          <option value="black">nero</option>
-        </select>
-      </label>
-      <p class="muted small">Le modifiche valgono dal prossimo cue.</p>
+      <!-- Un deck non finisce: non ha niente da regolare. -->
+      {#if !deck}
+        <label>
+          Alla fine
+          <select
+            value={it.end_action}
+            onchange={(e) => setItem(it, { end_action: e.currentTarget.value as Item["end_action"] })}
+          >
+            <option value="hold">resta l'ultimo frame</option>
+            <option value="black">nero</option>
+          </select>
+        </label>
+        <p class="muted small">Le modifiche valgono dal prossimo cue.</p>
+      {/if}
       {#if m?.info}
         {@const v = m.info.video}
         {@const a = m.info.audio}
         <dl>
-          {#if v}<dt>Video</dt><dd>{v.width}×{v.height} {v.codec}</dd>{/if}
-          {#if m.info.duration_ms != null}<dt>Durata file</dt><dd>{fmt(m.info.duration_ms, true)}</dd>{/if}
-          <dt>Audio</dt><dd>{a ? `${a.channels} ch, ${a.codec}` : "nessuno"}</dd>
+          {#if deck}
+            <dt>Pagine</dt><dd>{m.info.pages}</dd>
+          {:else}
+            {#if v}<dt>Video</dt><dd>{v.width}×{v.height} {v.codec}</dd>{/if}
+            {#if m.info.duration_ms != null}<dt>Durata file</dt><dd>{fmt(m.info.duration_ms, true)}</dd>{/if}
+            <dt>Audio</dt><dd>{a ? `${a.channels} ch, ${a.codec}` : "nessuno"}</dd>
+          {/if}
         </dl>
       {/if}
       {#each m?.preflight ?? [] as issue (issue.message)}

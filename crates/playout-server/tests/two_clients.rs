@@ -1,6 +1,9 @@
 //! Due client WebSocket sullo stesso server: vedono lo stesso stato e la stessa
 //! riproduzione. L'uscita va in un probe, senza finestra.
 
+#[path = "../../playout-media/tests/common/pdf.rs"]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -428,4 +431,53 @@ async fn rundown_next_e_modifiche() {
         text.contains("multipart/x-mixed-replace; boundary=frame"),
         "{text:.200}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slide_dal_server() {
+    let (dir, _, source) = project("slide");
+    let deck = source.with_file_name("deck.pdf");
+    common::pdf(&deck, 3, 1600, 900);
+    let mut p = Project::load(&dir).unwrap();
+    let media = playout_media::ingest(&dir, &mut p, &deck).unwrap();
+    let mario = p.speakers().next().unwrap().id.clone();
+    let item = p.add_item(&mario, media.clone()).unwrap().id.clone();
+    p.save(&dir).unwrap();
+    drop(p);
+    let addr = start(&dir).await;
+    let mut ws = connect(&addr).await;
+
+    refused(&mut ws, 1, json!({"cmd": "turn", "delta": 1})).await;
+    ok(&mut ws, 2, json!({"cmd": "cue", "item": item})).await;
+    ok(&mut ws, 3, json!({"cmd": "take"})).await;
+    let mut other = connect(&addr).await;
+    let s = until(&mut other, "snapshot", |v| is(v, "snapshot")).await;
+    assert_eq!(s["playback"]["slide"], json!({"page": 1, "pages": 3}));
+
+    let page = |n: u64| move |v: &Value| is(v, "playback") && v["slide"]["page"] == n;
+    ok(&mut ws, 4, json!({"cmd": "turn", "delta": 1})).await;
+    until(&mut other, "avanti", page(2)).await;
+    ok(&mut ws, 5, json!({"cmd": "page", "page": 3})).await;
+    until(&mut other, "salto", page(3)).await;
+    ok(&mut ws, 6, json!({"cmd": "turn", "delta": -5})).await;
+    until(&mut other, "non oltre la prima", page(1)).await;
+    refused(&mut ws, 7, json!({"cmd": "page", "page": 0})).await;
+    refused(&mut ws, 8, json!({"cmd": "page", "page": 4})).await;
+
+    for n in 1..=3 {
+        let (code, jpeg) = http(&addr, "GET", &format!("/pages/{media}/{n}.jpg"), b"").await;
+        assert_eq!(code, 200, "pagina {n}");
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    }
+    let (code, _) = http(&addr, "GET", &format!("/pages/{media}/4.jpg"), b"").await;
+    assert_eq!(code, 404);
+
+    ok(&mut ws, 9, json!({"cmd": "stop"})).await;
+    until(&mut other, "senza slide", |v| {
+        is(v, "playback") && v["slide"].is_null() && v["on_air"].is_null()
+    })
+    .await;
+    ok(&mut ws, 10, json!({"cmd": "remove", "node": item})).await;
+    ok(&mut ws, 11, json!({"cmd": "remove", "node": media})).await;
+    assert!(!playout_core::project::pages_dir(&dir, &media).exists());
 }

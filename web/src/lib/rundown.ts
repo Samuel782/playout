@@ -92,6 +92,13 @@ export function itemDuration(it: Item, m: Media | undefined): number | null {
   return (it.out_ms ?? full) - (it.in_ms ?? 0);
 }
 
+/** La colonna durata: per immagini e slide non c'è un tempo. */
+export function lengthLabel(m: Media | undefined, ms: number | null | undefined): string {
+  if (m?.info?.kind === "image") return "img";
+  if (m?.info?.kind === "pdf") return `${m.info.pages} pag`;
+  return fmt(ms);
+}
+
 /** `m:ss`, o `h:mm:ss`; con `tenths` anche i decimi. */
 export function fmt(ms: number | null | undefined, tenths = false): string {
   if (ms == null || !isFinite(ms)) return "–:––";

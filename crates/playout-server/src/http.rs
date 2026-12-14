@@ -1,7 +1,7 @@
 //! HTTP: upload dei media e miniature.
 
 use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
@@ -24,13 +24,33 @@ fn fail(code: StatusCode, e: impl Display) -> (StatusCode, String) {
 
 /// `GET /thumbs/<id media>.jpg`
 pub(crate) async fn thumb(State(app): State<Arc<App>>, UrlPath(file): UrlPath<String>) -> Response {
-    let id = file
+    match file.strip_suffix(".jpg").filter(|id| is_id(id)) {
+        Some(id) => jpeg(project::thumb_path(&app.dir, id)).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `GET /pages/<id media>/<pagina>.jpg`: miniatura di una pagina di un deck, da 1.
+pub(crate) async fn page(
+    State(app): State<Arc<App>>,
+    UrlPath((id, file)): UrlPath<(String, String)>,
+) -> Response {
+    let number = file
         .strip_suffix(".jpg")
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()));
-    let Some(id) = id else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match tokio::fs::read(project::thumb_path(&app.dir, id)).await {
+        .and_then(|n| n.parse::<u32>().ok());
+    match number.filter(|_| is_id(&id)) {
+        Some(n) => jpeg(project::pages_dir(&app.dir, &id).join(format!("{n}.jpg"))).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Solo lettere e cifre: l'id finisce in un percorso.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+async fn jpeg(path: PathBuf) -> Response {
+    match tokio::fs::read(path).await {
         Ok(jpeg) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),

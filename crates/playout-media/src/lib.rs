@@ -90,12 +90,14 @@ fn add(
 pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
     let path = project::media_path(dir, media);
     let thumb = project::thumb_path(dir, &media.id);
+    let pages = project::pages_dir(dir, &media.id);
     // Una miniatura vecchia non deve far credere che il file si decodifichi ancora.
     let _ = std::fs::remove_file(&thumb);
+    let _ = std::fs::remove_dir_all(&pages);
     media.info = None;
     media.preflight = Preflight::default();
     if pdf::is_pdf(&path) {
-        pdf::analyze(&path, &thumb, format, media);
+        pdf::analyze(&path, &thumb, &pages, format, media);
         return;
     }
     let info = match probe(&path) {

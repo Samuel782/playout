@@ -4,7 +4,7 @@
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
   import { uploads } from "./upload.svelte";
-  import { SYMBOL, fmt, issues, status } from "./rundown";
+  import { SYMBOL, issues, lengthLabel, status } from "./rundown";
 
   const project = $derived(server.project!);
   const used = $derived(
@@ -57,7 +57,7 @@
     >
       <span class={status(m)}>{SYMBOL[status(m)]}</span>
       <span class="name">{m.file}</span>
-      <span class="muted">{m.info?.kind === "image" ? "img" : fmt(m.info?.duration_ms)}</span>
+      <span class="muted">{lengthLabel(m, m.info?.duration_ms)}</span>
       {#if !used.has(m.id)}
         <button
           title="Togli dalla libreria (e dal disco)"

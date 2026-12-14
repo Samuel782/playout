@@ -11,6 +11,7 @@ export default defineConfig({
       "/ws": { target: server, ws: true },
       "/media": server,
       "/thumbs": server,
+      "/pages": server,
       "/program.mjpg": server,
       "/program.jpg": server,
     },

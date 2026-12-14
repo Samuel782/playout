@@ -5,6 +5,7 @@
   import Library from "./lib/Library.svelte";
   import Monitors from "./lib/Monitors.svelte";
   import Rundown from "./lib/Rundown.svelte";
+  import Slides from "./lib/Slides.svelte";
   import Transport from "./lib/Transport.svelte";
   import Vu from "./lib/Vu.svelte";
   import { server } from "./lib/server.svelte";
@@ -44,11 +45,19 @@
       ui.selected = r.id;
       document.querySelector(`[aria-selected="true"]`)?.scrollIntoView({ block: "nearest" });
     };
-    const actions: Record<string, () => void> = {
+    // Frecce e pagine (i tasti dei telecomandi) sfogliano le slide in onda.
+    const turn = (delta: number) => (pb.slide ? () => server.run({ cmd: "turn", delta }) : undefined);
+    const actions: Record<string, (() => void) | undefined> = {
+      ArrowLeft: turn(-1),
+      ArrowRight: turn(1),
+      PageUp: turn(-1),
+      PageDown: turn(1),
       " ": () => server.run({ cmd: "take" }),
       n: () => server.run({ cmd: "next" }),
       Escape: () => server.run({ cmd: "stop" }),
-      p: () => server.run({ cmd: pb.paused || pb.black ? "resume" : "pause" }),
+      // Le slide non si mettono in pausa: P serve solo a tornare dal nero (e se non sono in
+      // nero non fa niente, anche quando lo stato non è ancora arrivato).
+      p: () => server.run({ cmd: pb.slide || pb.paused || pb.black ? "resume" : "pause" }),
       b: () => server.run({ cmd: "black" }),
       ArrowDown: () => select(at + 1),
       ArrowUp: () => select(at < 0 ? list.length - 1 : at - 1),
@@ -85,6 +94,7 @@
       </div>
       <aside>
         <Monitors {now} />
+        <Slides />
         <Transport />
         <Vu />
         <div class="sep"></div>

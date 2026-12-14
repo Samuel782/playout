@@ -23,8 +23,11 @@ async fn client(app: Arc<App>, mut socket: WebSocket) {
     // I comandi di un client si eseguono in ordine, uno dopo l'altro, su un task a parte:
     // intanto gli eventi continuano ad arrivare.
     let (queue, requests) = mpsc::unbounded_channel();
-    // Finisce quando il client se ne va (la coda si chiude).
-    tokio::spawn(work(app.clone(), requests, reply_tx));
+    // I cambi di pagina hanno la loro coda: un cue lento non li ferma.
+    let (slide_queue, slide_requests) = mpsc::unbounded_channel();
+    // Finiscono quando il client se ne va (le code si chiudono).
+    tokio::spawn(work(app.clone(), requests, reply_tx.clone()));
+    tokio::spawn(work(app.clone(), slide_requests, reply_tx));
     if socket.send(Message::Text(app.snapshot())).await.is_err() {
         return;
     }
@@ -33,6 +36,11 @@ async fn client(app: Arc<App>, mut socket: WebSocket) {
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<Request>(&text) {
                     Ok(request) => {
+                        let queue = if request.command.is_slide() {
+                            &slide_queue
+                        } else {
+                            &queue
+                        };
                         let _ = queue.send(request);
                         continue;
                     }

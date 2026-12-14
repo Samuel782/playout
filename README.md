@@ -96,11 +96,13 @@ playout serve -p evento.playout [--windowed | --no-window] [--ndi] [--port 7480]
   `playback` (4 volte al secondo mentre va), `ended`, `clip_error`, `levels`. I comandi sono
   `{"id": 1, "cmd": "cue", "item": "<id>"}` (anche `take`, `next`, `auto_next`, `pause`,
   `resume`, `seek` con `ms`, `black`, `stop`, `volume`, gli `add_*`, `rename`, `set_panel`,
-  `set_speaker`, `set_item`, `remove`, `move`) e tornano con una `reply`, nell'ordine in cui
-  sono partiti. Formato completo in `crates/playout-server/src/protocol.rs`; i tipi
+  `set_speaker`, `set_item`, `remove`, `move`; per le slide in onda `turn` con `delta` e
+  `page` con `page`, da 1) e tornano con una `reply`, nell'ordine in cui sono partiti. I
+  cambi di pagina hanno una coda loro: non aspettano un cue lento. Formato completo in `crates/playout-server/src/protocol.rs`; i tipi
   TypeScript sono generati in `web/src/lib/types` (ts-rs, dai test).
 - `POST /media?name=clip.mp4` con il file come corpo: lo aggiunge alla libreria.
 - `GET /thumbs/<id>.jpg`: miniatura di un media.
+- `GET /pages/<id>/<n>.jpg`: miniatura della pagina `n` di un PDF.
 - `GET /program.jpg`, `/program.mjpg`: anteprima del program (480 px, 10 fps).
 
 Di default ascolta solo su questo computer; `--lan` lo apre alla rete locale (per ora senza
@@ -118,8 +120,11 @@ npm run dev                            # sviluppo: Vite su :5173, proxy verso :7
 ```
 
 Rundown ad albero con drag & drop (anche di file dal computer), libreria, preview e program,
-timer trascorso/rimanente, ispettore (in/out, loop, volume, fine). Tastiera: Spazio TAKE,
-N NEXT, P pausa, B nero, Esc STOP, frecce per muoversi, Invio per il cue.
+timer trascorso/rimanente, ispettore (in/out, loop, volume, fine). Con un PDF in onda sotto
+i monitor compare la griglia delle slide (clic per saltare). Tastiera: Spazio TAKE, N NEXT,
+P pausa, B nero, Esc STOP, frecce su/giù per muoversi nel rundown, Invio per il cue,
+←/→ e PagSu/PagGiù per le slide. Un progetto con PDF importati prima delle miniature per
+pagina le crea con `playout project preflight`.
 
 ## App desktop
 
