@@ -262,8 +262,14 @@ Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volt
   in PDF a mano.
 - ✅ *Fatto quando:* un deck di 80 slide scorre senza ritardi in 4K.
 
-**Stato: passo 1 di 2 fatto** (disegno, motore, CLI). Manca il passo 2: comandi del server e
-UI (avanti/indietro, griglia delle miniature, inspector).
+**Stato: fatti i due passi** (disegno, motore, CLI; poi server e UI). Il ritardo al cambio di
+slide è ridotto, non sparito (vedi sotto).
+- *Server e UI:* comandi `turn` e `page` sul deck in onda, con una coda loro (un cue lento
+  non li ferma); `playback.slide` dice pagina e totale a tutti i client. All'import ogni
+  pagina ha la sua miniatura (`thumbs/<id>/<n>.jpg`). La griglia sta sotto i monitor e
+  segue quello che è in onda; ←/→ e PagSu/PagGiù sfogliano.
+- *Limiti:* un deck pronto parte sempre dalla pagina 1; l'app Tauri non è stata provata
+  con la griglia.
 - *Com'è fatto:* `playout-media` apre il PDF e disegna una pagina alla volta in RGBA; il
   motore riceve solo frame (trait `Slides` in `playout-core`). Il player di un deck è
   `appsrc → imagefreeze → intersink`: cue, take, nero e hold sono quelli delle immagini. Un
@@ -282,11 +288,19 @@ UI (avanti/indietro, griglia delle miniature, inspector).
 - *Da sapere (memoria):* il deck in onda e quello pronto hanno ognuno il suo thread e le sue
   pagine.
 - *Aperti:* prova con deck esportati da PowerPoint, Canva e Google Slides; Windows; la
-  memoria si può ridurre. **Ritardo fra comando e uscita da risolvere:** ~100 ms al cambio
-  di slide, visibile a occhio. Non è il disegno (la pagina vicina è già pronta) ma la
-  latenza della pipeline di uscita, la stessa di video e audio (~150 ms misurati in Fase 2):
-  va misurata pezzo per pezzo e ridotta senza introdurre scatti, al più tardi con il clicker
-  (Fase 8).
+  memoria si può ridurre.
+- *Ritardo fra comando e uscita (ridotto il 14/12/2026):* cambio di slide in uscita, prima →
+  dopo, sul Mac M2: 1080p50 ~100 → ~72 ms, 2160p50 ~123 → ~89 ms, 1080p25 ~180 → ~130 ms,
+  1080p50 con NDI ~157 → ~127 ms. Per take, nero e audio il guadagno è solo quello della
+  pipeline di uscita (80 → 70 ms senza NDI, 140 → 120 ms con NDI). Cosa è cambiato: sorgente nera non live, `processing-deadline` dei sink a 10 ms, blocchi
+  audio di mezzo frame, attesa del combiner NDI dimezzata, `imagefreeze` dei deck live.
+  I margini di compositor e audio del program restano quelli di prima.
+- *Da sapere (ritardo):* si può scendere ancora (provato ~35 ms senza NDI) togliendo il
+  margine al compositor e al mixer audio, ma con la CPU carica in 4K l'audio scatta. Con NDI
+  il grosso resta in `ndisinkcombiner`, che tiene un frame per unirlo al suo audio. Le prove
+  di tenuta sono di 10 s per volta (8 di fila pulite in 4K sotto carico): non per ore, né
+  su Windows. Finestra in 4K (frame persi non peggio di prima) e audio ricevuto via NDI
+  (buchi non peggio di prima) controllati sul Mac.
 
 ### Fase 7 — Pagine web e YouTube
 - `playout-web`: webview di sistema in una finestra dedicata alla risoluzione d'uscita
@@ -325,8 +339,6 @@ UI (avanti/indietro, griglia delle miniature, inspector).
      al server (scelta consigliata, nessun permesso di sistema);
   2. sulla macchina di playout, con un listener globale dei tasti (Accessibilità su macOS),
      attivabile solo quando il contributo corrente è un deck.
-- **Ritardo comando → uscita:** con il clicker il relatore lo sente, va ridotto (vedi gli
-  aperti della Fase 6).
 - Regole: il clicker comanda solo le slide del relatore in onda, e la regia lo può bloccare.
 - **Monitor di confidenza**: pagina web/uscita dedicata con slide corrente e successiva,
   timer dell'intervento (con soglie colore), orologio, note e messaggi dalla regia.

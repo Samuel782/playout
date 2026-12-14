@@ -2,8 +2,11 @@
 //! pagina.
 //!
 //! ```text
-//! appsrc (RGBA) ─ videoconvert ─ caps ─ imagefreeze allow-replace ─ intersink
+//! appsrc (RGBA) ─ videoconvert ─ caps ─ imagefreeze allow-replace is-live ─ intersink
 //! ```
+//!
+//! `imagefreeze` è live: produce ogni frame al suo momento. Altrimenti si porta avanti di
+//! due frame, e il cambio pagina aspetta che escano quelli vecchi.
 //!
 //! Le pagine le disegna un thread del deck, così un cambio pagina non blocca il canale: il
 //! thread va sempre all'ultima pagina chiesta (chi preme tre volte non aspetta le pagine di
@@ -62,7 +65,7 @@ impl Deck {
         let pipeline = gst::parse::launch(&format!(
             "appsrc name=src format=time \
              caps=video/x-raw,format=RGBA,width={width},height={height},framerate=0/1 \
-             ! videoconvert n-threads=0 ! {caps} ! imagefreeze allow-replace=true \
+             ! videoconvert n-threads=0 ! {caps} ! imagefreeze allow-replace=true is-live=true \
              ! video/x-raw,framerate={fps}/1 ! intersink name=out sync=true producer-name={producer}",
             caps = raw_caps(format),
             fps = format.fps,

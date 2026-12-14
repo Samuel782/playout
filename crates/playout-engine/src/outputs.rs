@@ -83,12 +83,13 @@ impl OutputTarget for Ndi {
         if gst::ElementFactory::find("ndisink").is_none() {
             bail!("ndisink non disponibile (plugin NDI di gst-plugins-rs)");
         }
-        // Il combiner mette in ogni frame NDI l'audio dello stesso intervallo.
+        // Il combiner mette in ogni frame NDI l'audio dello stesso intervallo, e lo
+        // aspetta mezzo frame.
         let bin = branch(&format!(
             "queue name=video_in max-size-buffers=3 ! ndisinkcombiner name=comb latency={} \
              ! ndisink name=sink sync=true \
              queue name=audio_in max-size-time=200000000 ! comb.audio",
-            frame_ns(format)
+            frame_ns(format) / 2
         ))?;
         bin.by_name("sink")
             .context("ndisink mancante")?

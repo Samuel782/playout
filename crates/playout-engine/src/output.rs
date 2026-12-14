@@ -10,6 +10,9 @@
 //! intersrc (program audio) ──────┘                                           └─ fakesink
 //! ```
 //!
+//! Il ritardo fra un comando e l'uscita è la latenza di questa pipeline: la somma dei
+//! margini di sorgenti, mixer e sink. Ridurli oltre fa saltare l'audio sotto carico.
+//!
 //! Nero e silenzio di base tengono viva l'uscita anche senza clip. Il pad del program si
 //! nasconde (alpha 0, audio muto) per andare in nero; se il program smette di mandare
 //! frame, il compositor continua a mostrare l'ultimo ricevuto (hold).
@@ -60,6 +63,9 @@ impl ProgramMeter {
         self.stats.frames += 1;
     }
 }
+
+/// Quanto un sink di uscita concede all'elaborazione di un frame prima di mostrarlo.
+const PROCESSING_DEADLINE: Duration = Duration::from_millis(10);
 
 /// Formato video interno: lo usano sia l'uscita sia i player, così il compositor non
 /// converte nulla.
@@ -114,18 +120,21 @@ impl Output {
         let caps = raw_caps(format);
         let fps = format.fps;
         let frame_ns = frame_ns(format);
-        // Blocchi audio lunghi un frame: NDI e misure restano allineati al video.
-        let samples = 48_000 / fps.max(1);
+        // Blocchi audio di mezzo frame, e il mixer ne aspetta uno e mezzo: in tutto due
+        // frame di margine per l'audio del program che arriva in ritardo.
+        let samples = 48_000 / fps.max(1) / 2;
+        let block_ns = frame_ns / 2;
+        let audio_wait_ns = 2 * frame_ns - block_ns;
         let level_ns = LEVEL_INTERVAL.as_nanos();
         let pipeline = gst::parse::launch(&format!(
-            "videotestsrc is-live=true pattern=black ! {caps},framerate={fps}/1 ! mix.sink_0 \
+            "videotestsrc pattern=black ! {caps},framerate={fps}/1 ! mix.sink_0 \
              intersrc name=program producer-name={IDLE} ! videoconvertscale add-borders=true ! {caps} ! mix.sink_1 \
              compositor name=mix background=black latency={frame_ns} \
              ! {caps},framerate={fps}/1 ! tee name=video allow-not-linked=true \
              video. ! queue max-size-buffers=3 ! fakesink sync=true async=false \
              audiotestsrc is-live=true wave=silence samplesperbuffer={samples} ! {AUDIO} ! amix.sink_0 \
              intersrc name=program_audio producer-name={IDLE_AUDIO} ! audioconvert ! audioresample ! {AUDIO} ! amix.sink_1 \
-             audiomixer name=amix latency={frame_ns} output-buffer-duration={frame_ns} ! {AUDIO} \
+             audiomixer name=amix latency={audio_wait_ns} output-buffer-duration={block_ns} ! {AUDIO} \
              ! volume name=master ! level name=level interval={level_ns} post-messages=true \
              ! tee name=audio allow-not-linked=true \
              audio. ! queue max-size-time=200000000 ! fakesink sync=true async=false",
@@ -168,6 +177,13 @@ impl Output {
                 }
             }
             bins.push((label, bin));
+        }
+
+        // Il margine che ogni sink aggiunge alla latenza: di default 20 ms.
+        for sink in pipeline.iterate_recurse().into_iter().flatten() {
+            if sink.find_property("processing-deadline").is_some() {
+                sink.set_property("processing-deadline", PROCESSING_DEADLINE.as_nanos() as u64);
+            }
         }
 
         let source: Source = Arc::new(Mutex::new(None));
