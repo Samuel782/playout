@@ -132,9 +132,9 @@ pub enum EndAction {
 #[ts(export)]
 pub struct Media {
     pub id: Id,
-    /// Nome del file dentro `media/`.
+    /// Nome del file dentro `media/`; vuoto per una pagina web.
     pub file: String,
-    /// Percorso da cui è stato importato.
+    /// Percorso da cui è stato importato; per una pagina web, il suo indirizzo.
     pub source: String,
     /// Dimensione in byte.
     #[ts(type = "number")]
@@ -144,6 +144,13 @@ pub struct Media {
     pub info: Option<MediaInfo>,
     #[serde(default)]
     pub preflight: Preflight,
+}
+
+impl Media {
+    /// L'indirizzo, se è una pagina web (che non ha file).
+    pub fn url(&self) -> Option<&str> {
+        self.file.is_empty().then_some(self.source.as_str())
+    }
 }
 
 fn one() -> f64 {

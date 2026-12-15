@@ -55,6 +55,7 @@ pub fn serve(args: ServeArgs, config: &Config) -> Result<()> {
         events,
         Some(preview),
     );
+    server.set_web_host(program.web_host());
 
     // Il server gira su un altro thread: su macOS la finestra deve restare sul main thread.
     let stop = Arc::new(Notify::new());

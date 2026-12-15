@@ -47,6 +47,42 @@ pub fn ingest_upload(dir: &Path, project: &mut Project, tmp: &Path, name: &str) 
     result
 }
 
+/// `http://` o `https://`: un indirizzo, non un file.
+pub fn is_web_url(s: &str) -> bool {
+    let s = s.trim().to_ascii_lowercase();
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// Aggiunge una pagina web alla libreria: nessun file, solo l'indirizzo. Se c'è già lo
+/// stesso indirizzo, restituisce quello.
+pub fn add_web(project: &mut Project, url: &str) -> Result<Id> {
+    let url = url.trim();
+    if !is_web_url(url) || url.contains(' ') {
+        bail!("indirizzo non valido: serve http:// o https://");
+    }
+    if let Some(m) = project.media.iter().find(|m| m.url() == Some(url)) {
+        return Ok(m.id.clone());
+    }
+    let media = Media {
+        id: project.new_id(),
+        file: String::new(),
+        source: url.to_owned(),
+        size: 0,
+        info: Some(MediaInfo {
+            kind: MediaKind::Web,
+            container: None,
+            duration_ms: None,
+            pages: None,
+            video: None,
+            audio: None,
+        }),
+        preflight: Preflight::default(),
+    };
+    let id = media.id.clone();
+    project.media.push(media);
+    Ok(id)
+}
+
 /// Mette `source` in `media/` con un nome libero preso da `name` (con `place`: copia o
 /// sposta), lo analizza e lo aggiunge alla libreria. Se c'è già, restituisce quello.
 fn add(
@@ -60,7 +96,7 @@ fn add(
     let size = std::fs::metadata(source)
         .with_context(|| format!("lettura di {}", source.display()))?
         .len();
-    for m in &project.media {
+    for m in project.media.iter().filter(|m| m.url().is_none()) {
         if m.size == size && same_content(source, &project::media_path(dir, m), size) {
             return Ok(m.id.clone());
         }
@@ -88,6 +124,10 @@ fn add(
 
 /// Rilegge il media e rifà miniatura e preflight.
 pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
+    // Una pagina web non ha file da rileggere.
+    if media.url().is_some() {
+        return;
+    }
     let path = project::media_path(dir, media);
     let thumb = project::thumb_path(dir, &media.id);
     let pages = project::pages_dir(dir, &media.id);
@@ -120,6 +160,9 @@ pub fn analyze(dir: &Path, media: &mut Media, format: &OutputFormat) {
 pub fn recheck(dir: &Path, project: &mut Project) {
     let format = project.format;
     for m in &mut project.media {
+        if m.url().is_some() {
+            continue;
+        }
         let unchanged = std::fs::metadata(project::media_path(dir, m))
             .is_ok_and(|f| f.len() == m.size)
             && project::thumb_path(dir, &m.id).is_file();

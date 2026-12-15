@@ -3,7 +3,7 @@
   // contributo (inizio/fine, loop, volume, fine), info e preflight del media.
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
-  import { KIND_NAME, SYMBOL, fmt, hasTimeline, itemDuration, parseTime, status } from "./rundown";
+  import { KIND_NAME, SYMBOL, fmt, hasTimeline, itemDuration, mediaName, parseTime, status } from "./rundown";
   import type { Item } from "./types/Item";
   import type { Panel } from "./types/Panel";
   import type { Speaker } from "./types/Speaker";
@@ -108,7 +108,7 @@
     {#if it}
       <p class="file">
         <span class={status(m)}>{SYMBOL[status(m)]}</span>
-        {m?.file ?? it.media}
+        {m ? mediaName(m) : it.media}
       </p>
       {#if m?.info?.kind !== "image" && timeline}
         <div class="two">
@@ -168,6 +168,8 @@
         <dl>
           {#if deck}
             <dt>Pagine</dt><dd>{m.info.pages}</dd>
+          {:else if m.info.kind === "web"}
+            <dt>Tipo</dt><dd>pagina web, solo video (l'audio non c'è ancora)</dd>
           {:else}
             {#if v}<dt>Video</dt><dd>{v.width}×{v.height} {v.codec}</dd>{/if}
             {#if m.info.duration_ms != null}<dt>Durata file</dt><dd>{fmt(m.info.duration_ms, true)}</dd>{/if}

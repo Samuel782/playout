@@ -7,11 +7,11 @@ import type { Preflight } from "./Preflight";
  */
 export type Media = { id: string, 
 /**
- * Nome del file dentro `media/`.
+ * Nome del file dentro `media/`; vuoto per una pagina web.
  */
 file: string, 
 /**
- * Percorso da cui è stato importato.
+ * Percorso da cui è stato importato; per una pagina web, il suo indirizzo.
  */
 source: string, 
 /**

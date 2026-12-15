@@ -160,7 +160,7 @@ impl Host {
 
 impl WebHost for Host {
     fn source(&self, url: &str) -> Result<Box<dyn LiveSource>> {
-        if !is_url(url) {
+        if !playout_media::is_web_url(url) {
             bail!("indirizzo non valido: serve http:// o https://");
         }
         if !cfg!(target_os = "macos") {
@@ -176,12 +176,6 @@ impl WebHost for Host {
             capture: None,
         }))
     }
-}
-
-/// `http://` o `https://`.
-pub fn is_url(s: &str) -> bool {
-    let s = s.trim().to_ascii_lowercase();
-    s.starts_with("http://") || s.starts_with("https://")
 }
 
 struct WebSource {
@@ -240,18 +234,5 @@ impl FrameSink for Feed {
     fn on_video(&self, frame: &VideoFrame<'_>) {
         self.0
             .push_bgra(frame.width, frame.height, frame.stride, frame.data);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn indirizzi() {
-        assert!(is_url("https://esempio.it/a"));
-        assert!(is_url(" HTTP://esempio.it"));
-        assert!(!is_url("/Users/a/clip.mp4"));
-        assert!(!is_url("file:///a"));
     }
 }

@@ -148,7 +148,7 @@
         {#if m?.info?.video}
           <img class="thumb" src={`/thumbs/${m.id}.jpg`} alt="" loading="lazy" />
         {:else}
-          <span class="thumb empty">♪</span>
+          <span class="thumb empty">{m?.info?.kind === "web" ? "🌐" : "♪"}</span>
         {/if}
         <span class="status {st}" title={issues(m)}>{SYMBOL[st]}</span>
         <span class="name">{r.name}</span>

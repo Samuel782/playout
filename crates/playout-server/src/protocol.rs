@@ -76,6 +76,10 @@ pub enum Command {
         #[ts(optional)]
         organization: Option<String>,
     },
+    /// Aggiunge alla libreria una pagina web (solo l'indirizzo, nessun file).
+    AddWeb {
+        url: String,
+    },
     /// Aggiunge al relatore un contributo con un media della libreria.
     AddItem {
         speaker: String,

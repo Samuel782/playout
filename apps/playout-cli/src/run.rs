@@ -279,7 +279,7 @@ fn cue(ch: &Channel, file: &Path, options: ClipOptions) -> Result<()> {
 
 /// Prepara un indirizzo web o un file.
 fn cue_any(ch: &Channel, web: &dyn WebHost, what: &str, options: ClipOptions) -> Result<()> {
-    if web::is_url(what) {
+    if playout_media::is_web_url(what) {
         let source = web.source(what)?;
         ch.install(ch.prepare_live(Path::new(what), source)?);
         Ok(())

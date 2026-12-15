@@ -2,7 +2,7 @@
   // Preview (contributo pronto) e program (uscita vera, in piccolo), con il timer del
   // contributo in onda.
   import { server } from "./server.svelte";
-  import { fmt, itemRow } from "./rundown";
+  import { fmt, itemRow, mediaName } from "./rundown";
 
   let { now }: { now: number } = $props();
 
@@ -37,19 +37,19 @@
 
 <div class="monitors">
   <figure class="mon">
-    <figcaption><span class="tag cue">PREVIEW</span> {cued?.file ?? "—"}</figcaption>
+    <figcaption><span class="tag cue">PREVIEW</span> {cued ? mediaName(cued) : "—"}</figcaption>
     <div class="screen">
       {#if cued?.info?.video}
         <img src={`/thumbs/${cued.id}.jpg`} alt="" />
       {:else}
-        <span class="none">{pb.cued ? "audio" : "niente pronto"}</span>
+        <span class="none">{cued?.info?.kind === "web" ? "pagina web" : pb.cued ? "audio" : "niente pronto"}</span>
       {/if}
     </div>
   </figure>
   <figure class="mon">
     <figcaption>
       <span class="tag air">PROGRAM</span>
-      {onAir?.file ?? "—"}
+      {onAir ? mediaName(onAir) : "—"}
       {#if pb.black}<span class="state">NERO</span>{:else if pb.paused}<span class="state">PAUSA</span>{/if}
     </figcaption>
     <div class="screen program">

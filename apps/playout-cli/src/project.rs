@@ -75,7 +75,8 @@ enum Add {
         #[arg(long)]
         org: Option<String>,
     },
-    /// Copia i file nel progetto, li verifica e li aggiunge al relatore.
+    /// Copia i file nel progetto, li verifica e li aggiunge al relatore. Un indirizzo
+    /// http(s):// si aggiunge come pagina web (senza file).
     Contributo {
         relatore: String,
         #[arg(required = true)]
@@ -113,7 +114,12 @@ pub fn run(args: ProjectArgs, config: &Config) -> Result<()> {
             let mut p = Project::load(dir)?;
             p.speaker_mut(&relatore)?;
             for file in files {
-                let media = playout_media::ingest(dir, &mut p, &file)?;
+                let text = file.to_string_lossy();
+                let media = if playout_media::is_web_url(&text) {
+                    playout_media::add_web(&mut p, &text)?
+                } else {
+                    playout_media::ingest(dir, &mut p, &file)?
+                };
                 let item = p.add_item(&relatore, media.clone())?;
                 item.volume = vol;
                 item.looping = looping;
@@ -210,7 +216,8 @@ fn print_speaker(p: &Project, sp: &Speaker) {
 
 /// Una riga per il media, poi i problemi sotto.
 fn print_media(m: &Media, indent: &str) {
-    let mut line = format!("{indent}{} {}", symbol(&m.preflight), m.file);
+    let name = m.url().unwrap_or(&m.file);
+    let mut line = format!("{indent}{} {name}", symbol(&m.preflight));
     if let Some(info) = &m.info {
         if let Some(d) = info.duration_ms {
             line += &format!("  {}", fmt_time(Duration::from_millis(d)));

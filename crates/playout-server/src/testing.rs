@@ -9,7 +9,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use playout_core::Project;
 use playout_core::config::OutputFormat;
-use playout_engine::{Channel, VideoProbe};
+use playout_engine::{Channel, LiveFeed, LiveSource, VideoProbe, WebHost};
 
 use crate::app::App;
 
@@ -110,4 +110,27 @@ pub(crate) fn app(name: &str) -> (Arc<App>, [String; 3]) {
         Channel::new(FORMAT, vec![Box::new(VideoProbe(Arc::new(|_| {})))]).expect("canale");
     channel.start().unwrap();
     (App::new(dir, p, channel, events, None), items)
+}
+
+/// Un host web finto: ogni pagina è un grigio che arriva a 30 fps.
+pub(crate) struct FakeWeb;
+
+struct GraySource;
+
+impl LiveSource for GraySource {
+    fn start(&mut self, feed: LiveFeed) -> anyhow::Result<()> {
+        std::thread::spawn(move || {
+            let frame = vec![128u8; 160 * 90 * 4];
+            while feed.push_bgra(160, 90, 160 * 4, &frame) {
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        Ok(())
+    }
+}
+
+impl WebHost for FakeWeb {
+    fn source(&self, _url: &str) -> anyhow::Result<Box<dyn LiveSource>> {
+        Ok(Box::new(GraySource))
+    }
 }

@@ -3,15 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Utf8Bytes;
 use playout_core::Project;
 use playout_core::preflight::MediaKind;
-use playout_core::project::{self, Id};
-use playout_engine::{Channel, ClipOptions, Event};
+use playout_core::project::{self, Id, Item, Media};
+use playout_engine::{Channel, ClipOptions, Event, Prepared, WebHost};
 use playout_media::pdf::PdfDeck;
 use tokio::sync::broadcast;
 
@@ -32,6 +32,8 @@ pub(crate) struct App {
     /// I comandi del canale passano uno alla volta. Si tiene per poco: un cue apre la clip
     /// prima, senza lock, e lo prende solo per installarla.
     playback: Mutex<()>,
+    /// Chi sa aprire una pagina web (la CLI sì, l'app ancora no).
+    web: OnceLock<Arc<dyn WebHost>>,
     /// Cresce a ogni cue: se ne parte uno nuovo mentre un vecchio si apre, vince il nuovo.
     cue_generation: AtomicU64,
     /// Nei test: il prossimo cue, aperta la clip, aspetta qui (un cue lento).
@@ -41,6 +43,12 @@ pub(crate) struct App {
     ingest: Mutex<()>,
     pub events: broadcast::Sender<Utf8Bytes>,
     pub preview: Option<Preview>,
+}
+
+/// Cosa si apre per un cue: una pagina web o un file.
+enum Cueing {
+    Web(String),
+    File((PathBuf, ClipOptions, bool)),
 }
 
 struct State {
@@ -67,6 +75,7 @@ impl App {
                 playback: Playback::default(),
             }),
             playback: Mutex::new(()),
+            web: OnceLock::new(),
             cue_generation: AtomicU64::new(0),
             #[cfg(test)]
             cue_gate: Mutex::new(None),
@@ -81,6 +90,11 @@ impl App {
         let weak = Arc::downgrade(&app);
         std::thread::spawn(move || tick(&weak));
         app
+    }
+
+    /// Da qui in poi i contributi web si aprono con `host`. Una volta sola.
+    pub fn set_web_host(&self, host: Arc<dyn WebHost>) {
+        let _ = self.web.set(host);
     }
 
     pub fn project(&self) -> Project {
@@ -157,6 +171,7 @@ impl App {
             } => self
                 .mutate(|p| p.add_speaker(&panel, &name, role, organization))
                 .map(Some),
+            Command::AddWeb { url } => self.mutate(|p| playout_media::add_web(p, &url)).map(Some),
             Command::AddItem { speaker, media } => self
                 .mutate(|p| {
                     if p.media(&media).is_none() {
@@ -224,7 +239,9 @@ impl App {
                     Ok(removed)
                 })?;
                 if let Some(media) = removed {
-                    let _ = std::fs::remove_file(project::media_path(&self.dir, &media));
+                    if media.url().is_none() {
+                        let _ = std::fs::remove_file(project::media_path(&self.dir, &media));
+                    }
                     project::remove_thumbs(&self.dir, &media.id);
                 }
                 Ok(None)
@@ -298,7 +315,7 @@ impl App {
     /// serve solo per installarla, e lì si ricontrolla che il cue sia ancora quello giusto.
     fn cue(&self, item: &str) -> Result<()> {
         let generation = self.cue_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let (path, options, slides) = {
+        let what = {
             let st = self.state();
             let p = &st.project;
             let it = p
@@ -307,25 +324,53 @@ impl App {
             let media = p
                 .media(&it.media)
                 .with_context(|| format!("media «{}» non c'è", it.media))?;
-            let options = ClipOptions {
-                end_action: it.end_action,
-                volume: it.volume,
-                start: Duration::from_millis(it.in_ms.unwrap_or(0)),
-                end: it.out_ms.map(Duration::from_millis),
-                looping: it.looping,
-            };
-            let slides = media
-                .info
-                .as_ref()
-                .is_some_and(|i| i.kind == MediaKind::Pdf);
-            (project::media_path(&self.dir, media), options, slides)
+            if let Some(url) = media.url() {
+                Cueing::Web(url.to_owned())
+            } else {
+                Cueing::File(self.file_cue(media, it))
+            }
         };
-        let prepared = if slides {
-            let deck = PdfDeck::open(&path)?;
-            self.channel.prepare_deck(&path, Box::new(deck))?
-        } else {
-            self.channel.prepare(&path, options)?
+        let prepared = match what {
+            Cueing::Web(url) => self.prepare_web(&url)?,
+            Cueing::File((path, options, slides)) => {
+                if slides {
+                    let deck = PdfDeck::open(&path)?;
+                    self.channel.prepare_deck(&path, Box::new(deck))?
+                } else {
+                    self.channel.prepare(&path, options)?
+                }
+            }
         };
+        self.cue_prepared(generation, item, prepared)
+    }
+
+    /// Percorso, opzioni e tipo di un contributo con un file.
+    fn file_cue(&self, media: &Media, it: &Item) -> (PathBuf, ClipOptions, bool) {
+        let options = ClipOptions {
+            end_action: it.end_action,
+            volume: it.volume,
+            start: Duration::from_millis(it.in_ms.unwrap_or(0)),
+            end: it.out_ms.map(Duration::from_millis),
+            looping: it.looping,
+        };
+        let slides = media
+            .info
+            .as_ref()
+            .is_some_and(|i| i.kind == MediaKind::Pdf);
+        (project::media_path(&self.dir, media), options, slides)
+    }
+
+    /// Apre la pagina web `url` come sorgente live. L'indirizzo sta al posto del percorso.
+    fn prepare_web(&self, url: &str) -> Result<Prepared> {
+        let host = self
+            .web
+            .get()
+            .context("le pagine web non sono ancora supportate in questa app")?;
+        self.channel.prepare_live(Path::new(url), host.source(url)?)
+    }
+
+    /// Mette il contributo preparato fra i pronti, se il cue è ancora quello giusto.
+    fn cue_prepared(&self, generation: u64, item: &str, prepared: Prepared) -> Result<()> {
         #[cfg(test)]
         {
             let gate = lock(&self.cue_gate).take();
@@ -563,6 +608,72 @@ mod tests {
         let err = old.join().unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("più recente"), "{err:#}");
         assert_eq!(cued(&app), Some(b), "resta il cue più recente");
+    }
+
+    fn add_web(app: &App, url: &str) -> Result<Id> {
+        Ok(app
+            .execute(Command::AddWeb { url: url.into() })?
+            .expect("id del media"))
+    }
+
+    fn web_item(app: &App, url: &str) -> Id {
+        let media = add_web(app, url).unwrap();
+        let speaker = app.project().speakers().next().unwrap().id.clone();
+        app.execute(Command::AddItem { speaker, media })
+            .unwrap()
+            .expect("id del contributo")
+    }
+
+    #[test]
+    fn pagina_web_cue_take_e_stop() {
+        let (app, _) = app("web");
+        app.set_web_host(Arc::new(crate::testing::FakeWeb));
+        let item = web_item(&app, "https://esempio.test/pagina");
+        app.execute(Command::Cue { item: item.clone() }).unwrap();
+        assert_eq!(cued(&app), Some(item.clone()));
+        app.execute(Command::Take).unwrap();
+        {
+            let st = app.state();
+            assert_eq!(st.playback.on_air.as_ref(), Some(&item));
+            // Il live non ha timeline.
+            assert!(!st.playback.can_pause && !st.playback.can_seek);
+        }
+        assert!(app.execute(Command::Pause).is_err());
+        app.execute(Command::Stop).unwrap();
+        assert_eq!(app.state().playback.on_air, None);
+    }
+
+    #[test]
+    fn pagina_web_senza_host_e_un_errore() {
+        let (app, _) = app("web-no-host");
+        let item = web_item(&app, "https://esempio.test/");
+        let err = app.execute(Command::Cue { item }).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("non sono ancora supportate"),
+            "{err:#}"
+        );
+        assert_eq!(cued(&app), None);
+    }
+
+    #[test]
+    fn indirizzi_web_si_validano_e_non_si_duplicano() {
+        let (app, _) = app("web-add");
+        assert!(add_web(&app, "/Users/a/clip.mp4").is_err());
+        assert!(add_web(&app, "ftp://esempio.test").is_err());
+        assert!(add_web(&app, "https://esempio.test/a b").is_err());
+        let a = add_web(&app, "https://esempio.test/").unwrap();
+        assert_eq!(add_web(&app, " https://esempio.test/ ").unwrap(), a);
+        let p = app.project();
+        let m = p.media(&a).unwrap();
+        assert_eq!(m.url(), Some("https://esempio.test/"));
+        assert_eq!(
+            m.info.as_ref().map(|i| i.kind),
+            Some(MediaKind::Web),
+            "{m:?}"
+        );
+        // Togliere un media web non tocca il disco e funziona.
+        app.execute(Command::Remove { node: a.clone() }).unwrap();
+        assert!(app.project().media(&a).is_none());
     }
 
     #[test]

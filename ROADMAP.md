@@ -333,7 +333,9 @@ slide è ridotto, non sparito (vedi sotto).
 - ✅ *Fatto quando:* una sezione di una pagina e un video YouTube vanno in onda puliti, con
   audio e senza alcun elemento del browser, sia a 1080p sia in 4K.
 - *Passo 1 (primo giro, solo Mac, solo video):* una pagina web si porta in onda dalla CLI con
-  `load https://…`. Il motore riceve frame da una `LiveSource` (`playout-engine`), la CLI
+  `load https://…`, e dal progetto: `MediaKind::Web` (nessun file, `source` = indirizzo),
+  comando `add_web`, campo «Aggiungi pagina» nella libreria della UI; `playout serve` dà al
+  server l'host web della CLI (`Server::set_web_host`). Il motore riceve frame da una `LiveSource` (`playout-engine`), la CLI
   apre la finestra nello stesso loop dell'uscita e la cattura con ScreenCaptureKit
   (`apps/playout-cli/src/web.rs`). Provato con una pagina vera: cue, take, stop e chiusura
   della finestra. Limiti noti:
@@ -344,8 +346,8 @@ slide è ridotto, non sparito (vedi sotto).
     frame è ripetuto (piccolo scatto, da misurare);
   - la finestra web a 4K è più grande dello schermo: da provare;
   - nella prova la pagina è scesa da sola verso il fondo: da capire (eventi di scroll?);
-  - nel server (passo 5) l'indirizzo viaggerà al posto del percorso in eventi e stato:
-    scorciatoia da togliere con un tipo di percorso vero;
+  - l'indirizzo viaggia al posto del percorso negli eventi del canale (`Event::Cued`,
+    `Taken`…): scorciatoia da togliere con un tipo di percorso vero;
   - Tauri e Windows rispondono «non ancora supportato».
 
 ### Fase 8 — Clicker e monitor di confidenza

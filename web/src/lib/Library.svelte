@@ -4,13 +4,21 @@
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
   import { uploads } from "./upload.svelte";
-  import { SYMBOL, issues, lengthLabel, status } from "./rundown";
+  import { SYMBOL, issues, lengthLabel, mediaName, status } from "./rundown";
 
   const project = $derived(server.project!);
   const used = $derived(
     new Set(server.rundown.list.flatMap((r) => (r.kind === "item" ? [r.node.media] : []))),
   );
   let over = $state(false);
+  let address = $state("");
+
+  function addWeb(e: SubmitEvent) {
+    e.preventDefault();
+    const url = address.trim();
+    // Un errore (indirizzo non valido) appare già come avviso.
+    if (url) server.send({ cmd: "add_web", url }).then(() => (address = ""), () => {});
+  }
 
   function drop(e: DragEvent) {
     over = false;
@@ -50,18 +58,20 @@
       ondragstart={(e) => {
         ui.drag = { type: "media", id: m.id };
         e.dataTransfer!.effectAllowed = "copy";
-        e.dataTransfer!.setData("text/plain", m.file);
+        e.dataTransfer!.setData("text/plain", mediaName(m));
       }}
       ondragend={() => ui.endDrag()}
       title={issues(m)}
     >
       <span class={status(m)}>{SYMBOL[status(m)]}</span>
-      <span class="name">{m.file}</span>
+      <span class="name">{mediaName(m)}</span>
       <span class="muted">{lengthLabel(m, m.info?.duration_ms)}</span>
       {#if !used.has(m.id)}
         <button
           title="Togli dalla libreria (e dal disco)"
-          onclick={() => confirm(`Togliere ${m.file} dal progetto e dal disco?`) && server.run({ cmd: "remove", node: m.id })}
+          onclick={() =>
+            confirm(m.file ? `Togliere ${m.file} dal progetto e dal disco?` : `Togliere ${m.source} dal progetto?`) &&
+            server.run({ cmd: "remove", node: m.id })}
           >✕</button
         >
       {/if}
@@ -69,6 +79,11 @@
   {:else}
     <p class="muted">Trascina qui i file, o direttamente su un relatore.</p>
   {/each}
+  <form class="web" onsubmit={addWeb}>
+    <input type="url" placeholder="https://… pagina web" bind:value={address} aria-label="Indirizzo di una pagina web" />
+    <button type="submit" disabled={!address.trim()}>Aggiungi pagina</button>
+  </form>
+
 </section>
 
 <style>
@@ -111,6 +126,15 @@
   .media button {
     padding: 0 6px;
     font-size: 11px;
+  }
+  .web {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .web input {
+    flex: 1;
+    min-width: 0;
   }
   progress {
     width: 80px;

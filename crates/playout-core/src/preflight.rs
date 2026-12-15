@@ -14,6 +14,8 @@ pub enum MediaKind {
     Image,
     /// Deck di slide. In [`MediaInfo::video`] c'è la misura della prima pagina, in punti.
     Pdf,
+    /// Pagina web: nessun file, l'indirizzo sta in [`crate::project::Media::source`].
+    Web,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -131,6 +133,10 @@ impl VideoInfo {
 /// Controlla un media letto bene rispetto al formato di uscita.
 pub fn check(info: &MediaInfo, format: &OutputFormat) -> Preflight {
     let mut p = Preflight::default();
+    if info.kind == MediaKind::Web {
+        // Si cattura alla risoluzione d'uscita: non c'è niente da confrontare.
+        return p;
+    }
     let Some(v) = &info.video else {
         p.error("nessuna traccia video");
         return p;

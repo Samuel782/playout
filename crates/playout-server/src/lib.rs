@@ -60,6 +60,11 @@ impl Server {
         }
     }
 
+    /// Chi apre le pagine web (finestra e cattura): senza, un contributo web non si prepara.
+    pub fn set_web_host(&self, host: Arc<dyn playout_engine::WebHost>) {
+        self.app.set_web_host(host);
+    }
+
     /// Il progetto com'è adesso.
     pub fn project(&self) -> Project {
         self.app.project()
