@@ -83,6 +83,7 @@ fn channel() -> (Channel, Receiver<Event>, Arc<Pixels>) {
 struct Media {
     clip: PathBuf,
     image: PathBuf,
+    beat: PathBuf,
 }
 
 fn media() -> &'static Media {
@@ -93,11 +94,17 @@ fn media() -> &'static Media {
         Media {
             clip: white_clip(&dir),
             image: red_square(&dir),
+            beat: beat_clip(&dir),
         }
     })
 }
 
 fn render(description: &str, out: &Path) {
+    render_files(description, &[], out);
+}
+
+/// Come `render`, con dei `filesrc` (nome, file) nella pipeline.
+fn render_files(description: &str, sources: &[(&str, &Path)], out: &Path) {
     playout_engine::init().unwrap();
     // Il percorso va come proprietà: nel testo della pipeline le `\` di Windows sono escape.
     let p = gst::parse::launch(&format!("{description} ! filesink name=out"))
@@ -105,6 +112,9 @@ fn render(description: &str, out: &Path) {
         .downcast::<gst::Bin>()
         .unwrap();
     p.by_name("out").unwrap().set_property("location", out);
+    for (name, path) in sources {
+        p.by_name(name).unwrap().set_property("location", *path);
+    }
     p.set_state(gst::State::Playing).unwrap();
     let bus = p.bus().unwrap();
     let msg = bus
@@ -125,6 +135,61 @@ fn white_clip(dir: &Path) -> PathBuf {
          ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! mux. \
          videotestsrc num-buffers=25 pattern=white \
          ! video/x-raw,width=640,height=360,framerate=25/1 ! jpegenc ! avimux name=mux",
+        &out,
+    );
+    out
+}
+
+/// Clip di 3 s con un lampo bianco e un bip a 440 Hz ogni mezzo secondo, insieme (200 ms
+/// l'uno, 6 volte). Frame e campioni si scrivono qui, senza generatori che sbagliano il
+/// tempo.
+fn beat_clip(dir: &Path) -> PathBuf {
+    const FPS: usize = 25;
+    const SECONDS: usize = 3;
+    let frame_ms = |f: usize| f * 1000 / FPS;
+    let video: Vec<u8> = (0..FPS * SECONDS)
+        .flat_map(|f| vec![if frame_ms(f) % 500 < 200 { 235 } else { 16 }; 640 * 360])
+        .collect();
+    let mut wav = Vec::new();
+    let samples = 48_000 * SECONDS;
+    for header in [
+        b"RIFF".as_slice(),
+        &(36 + samples as u32 * 4).to_le_bytes(),
+        b"WAVEfmt ",
+        &16u32.to_le_bytes(),
+        &1u16.to_le_bytes(), // PCM
+        &2u16.to_le_bytes(), // stereo
+        &48_000u32.to_le_bytes(),
+        &(48_000u32 * 4).to_le_bytes(),
+        &4u16.to_le_bytes(),
+        &16u16.to_le_bytes(),
+        b"data",
+        &(samples as u32 * 4).to_le_bytes(),
+    ] {
+        wav.extend_from_slice(header);
+    }
+    for n in 0..samples {
+        let on = n / 48 % 500 < 200;
+        let x = if on {
+            (16_000.0 * (std::f32::consts::TAU * 440.0 * n as f32 / 48_000.0).sin()) as i16
+        } else {
+            0
+        };
+        wav.extend_from_slice(&x.to_le_bytes());
+        wav.extend_from_slice(&x.to_le_bytes());
+    }
+    let (gray, pcm, out) = (
+        dir.join("beat.gray"),
+        dir.join("beat.wav"),
+        dir.join("beat.avi"),
+    );
+    std::fs::write(&gray, video).unwrap();
+    std::fs::write(&pcm, wav).unwrap();
+    render_files(
+        "filesrc name=audio ! wavparse ! audioconvert ! mux. \
+         filesrc name=video ! rawvideoparse format=gray8 width=640 height=360 framerate=25/1 \
+         ! videoconvert ! jpegenc ! avimux name=mux",
+        &[("audio", &pcm), ("video", &gray)],
         &out,
     );
     out
@@ -158,7 +223,7 @@ fn settle() {
 #[test]
 fn cue_take_hold_nero() {
     let _one = serial();
-    let Media { clip, image } = media();
+    let Media { clip, image, .. } = media();
     let (ch, rx, px) = channel();
 
     settle();
@@ -339,27 +404,41 @@ fn audio_segue_la_clip() {
     assert!(px.center() > 200);
 }
 
-/// Video e audio della clip partono insieme: si misura quando il probe video vede il
-/// bianco e quando quello audio sente il tono (entrambi i sink vanno a tempo d'orologio).
+/// Quando un segnale si accende: i tempi dei fronti di salita, visti dal probe.
+#[derive(Default)]
+struct Onsets {
+    on: bool,
+    at: Vec<Duration>,
+}
+
+impl Onsets {
+    fn feed(&mut self, on: bool, now: Duration) {
+        if on && !self.on {
+            self.at.push(now);
+        }
+        self.on = on;
+    }
+}
+
+/// Video e audio della clip escono insieme. Si misura lo scarto fra ogni lampo e il bip più
+/// vicino e si guarda quello centrale: sul primo frame solo, un runner lento sbaglia di
+/// 100 ms e più (i probe vanno a tempo d'orologio), uno sfasamento vero resta su tutti.
 #[test]
 fn video_e_audio_in_sync() {
     let _one = serial();
-    let clip = &media().clip;
+    let clip = &media().beat;
     let px = Arc::new(Pixels::default());
     let t0 = Instant::now();
-    let first_video = Arc::new(std::sync::OnceLock::<Duration>::new());
-    let first_audio = Arc::new(std::sync::OnceLock::<Duration>::new());
-    let (v, a) = (first_video.clone(), first_audio.clone());
+    let video = Arc::new(std::sync::Mutex::new(Onsets::default()));
+    let audio = Arc::new(std::sync::Mutex::new(Onsets::default()));
+    let (v, a) = (video.clone(), audio.clone());
     let mut outputs = probes(&px);
     outputs.push(Box::new(VideoProbe(Arc::new(move |data: &[u8]| {
-        if data[(H / 2 * W + W / 2) as usize] > 200 {
-            let _ = v.set(t0.elapsed());
-        }
+        let on = data[(H / 2 * W + W / 2) as usize] > 200;
+        v.lock().unwrap().feed(on, t0.elapsed());
     }))));
     outputs.push(Box::new(AudioProbe(Arc::new(move |samples: &[f32]| {
-        if rms(samples) > 0.2 {
-            let _ = a.set(t0.elapsed());
-        }
+        a.lock().unwrap().feed(rms(samples) > 0.2, t0.elapsed());
     }))));
     let (ch, rx) = Channel::new(FORMAT, outputs).unwrap();
     ch.start().unwrap();
@@ -367,11 +446,31 @@ fn video_e_audio_in_sync() {
     ch.cue(clip, EndAction::Hold).unwrap();
     ch.take().unwrap();
     wait_for(&rx, |e| matches!(e, Event::Ended { .. }));
-    let (v, a) = (*first_video.get().unwrap(), *first_audio.get().unwrap());
-    let diff = v.abs_diff(a);
+    settle();
+    let (video, audio) = (video.lock().unwrap(), audio.lock().unwrap());
     assert!(
-        diff <= Duration::from_millis(60),
-        "video a {v:?}, audio a {a:?}: scarto {diff:?}"
+        video.at.len() >= 4 && audio.at.len() >= 4,
+        "lampi {:?}, bip {:?}",
+        video.at,
+        audio.at
+    );
+    let ms = |d: &Duration| d.as_millis() as i64;
+    let mut diffs: Vec<i64> = video
+        .at
+        .iter()
+        .filter_map(|v| {
+            audio
+                .at
+                .iter()
+                .map(|a| ms(a) - ms(v))
+                .min_by_key(|d| d.abs())
+        })
+        .collect();
+    diffs.sort();
+    let median = diffs[diffs.len() / 2];
+    assert!(
+        median.abs() <= 60,
+        "scarto audio-video mediano {median} ms (tutti: {diffs:?})"
     );
 }
 
