@@ -11,7 +11,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use playout_core::config::OutputFormat;
 use playout_engine::{
-    AudioProbe, Channel, ClipOptions, EndAction, Event, OutputTarget, Slides, VideoProbe,
+    AudioProbe, Channel, ClipOptions, EndAction, Event, LiveFeed, LiveSource, OutputTarget, Slides,
+    VideoProbe,
 };
 
 const W: u32 = 320;
@@ -623,4 +624,128 @@ fn slide_avanti_indietro_e_nero() {
     settle();
     assert_eq!(luma(&px), NERO);
     assert_eq!(ch.status().slide, None);
+}
+
+/// Sorgente live di prova: un grigio che si cambia dal test. Il thread finisce quando il
+/// player si chiude (`push_bgra` torna `false`) e lo dice con `ended`.
+struct Gray {
+    level: Arc<AtomicU8>,
+    /// Se `false` non spinge frame: come una pagina ferma.
+    sending: Arc<std::sync::atomic::AtomicBool>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    /// Righe con riempimento, come fa la cattura vera.
+    padded: bool,
+    silent: bool,
+}
+
+impl LiveSource for Gray {
+    fn start(&mut self, feed: LiveFeed) -> anyhow::Result<()> {
+        if self.silent {
+            return Ok(());
+        }
+        let (level, sending, ended) =
+            (self.level.clone(), self.sending.clone(), self.ended.clone());
+        let stride = if self.padded { 640 + 64 } else { 640 };
+        std::thread::spawn(move || {
+            // 160×90: più piccolo dell'uscita, deve finire al centro con le bande.
+            let mut frame = vec![0u8; stride * 90];
+            loop {
+                if sending.load(Ordering::Relaxed) {
+                    frame.fill(level.load(Ordering::Relaxed));
+                    if !feed.push_bgra(160, 90, stride, &frame) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            ended.store(true, Ordering::Relaxed);
+        });
+        Ok(())
+    }
+}
+
+fn gray(level: u8, padded: bool) -> Gray {
+    Gray {
+        level: Arc::new(AtomicU8::new(level)),
+        sending: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        ended: Arc::default(),
+        padded,
+        silent: false,
+    }
+}
+
+#[test]
+fn sorgente_live_cue_take_ferma_e_stop() {
+    let _one = serial();
+    let (ch, rx, px) = channel();
+    let near = |px: &Pixels, want: u8, what: &str| {
+        let got = px.center();
+        assert!(got.abs_diff(want) <= 6, "{what}: luma {got}, attesa {want}");
+    };
+    for padded in [false, true] {
+        let src = gray(130, padded);
+        let (level, sending, ended) = (src.level.clone(), src.sending.clone(), src.ended.clone());
+        let prepared = ch
+            .prepare_live(Path::new("https://esempio.test/pagina"), Box::new(src))
+            .unwrap();
+        ch.install(prepared);
+        wait_for(&rx, |e| matches!(e, Event::Cued { .. }));
+        settle();
+        assert_eq!(px.center(), NERO, "il cue non va in onda");
+
+        ch.take().unwrap();
+        settle();
+        near(&px, 128, "dopo il take");
+        let status = ch.status();
+        assert!(
+            !status.can_pause && !status.can_seek,
+            "il live non ha timeline"
+        );
+        assert!(ch.pause().is_err() && ch.seek(Duration::ZERO).is_err());
+        assert!(ch.turn(1).is_err(), "non è un deck");
+
+        // Il frame nuovo sostituisce il vecchio.
+        level.store(200, Ordering::Relaxed);
+        settle();
+        near(&px, 188, "frame nuovo");
+
+        // Una pagina ferma non manda frame: l'uscita tiene l'ultimo.
+        sending.store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1200));
+        near(&px, 188, "pagina ferma");
+
+        ch.stop();
+        settle();
+        assert_eq!(px.center(), NERO);
+        assert!(
+            !ended.load(Ordering::Relaxed),
+            "la clip è ancora fra le pronte o in onda?"
+        );
+        // Buttare la clip ferma la sorgente.
+        sending.store(true, Ordering::Relaxed);
+        ch.cue(&media().image, ClipOptions::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            ended.load(Ordering::Relaxed),
+            "la sorgente non si è fermata"
+        );
+    }
+}
+
+#[test]
+fn sorgente_live_senza_frame_e_un_errore() {
+    let _one = serial();
+    let (ch, _rx, _px) = channel();
+    let mut src = gray(0, false);
+    src.silent = true;
+    let t0 = Instant::now();
+    let err = ch
+        .prepare_live(Path::new("https://esempio.test"), Box::new(src))
+        .err()
+        .expect("senza frame deve fallire");
+    assert!(format!("{err:#}").contains("non manda immagini"), "{err:#}");
+    assert!(t0.elapsed() < Duration::from_secs(15));
 }

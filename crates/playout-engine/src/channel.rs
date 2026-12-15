@@ -17,6 +17,7 @@ use playout_core::config::OutputFormat;
 use playout_core::slides::Slides;
 
 use crate::deck::Deck;
+use crate::live::LiveSource;
 use crate::lock;
 use crate::output::{Output, ProgramStats, SinkStats};
 use crate::outputs::{AudioLevels, OutputTarget};
@@ -217,6 +218,16 @@ impl Channel {
     /// Come [`Channel::prepare`], per un deck.
     pub fn prepare_deck(&self, path: &Path, slides: Box<dyn Slides>) -> Result<Prepared> {
         let player = Player::open_deck(path, slides, self.inner.format, self.on_player())?;
+        Ok(Prepared {
+            player,
+            end_action: EndAction::Hold,
+        })
+    }
+
+    /// Prepara una sorgente live (una pagina web). `label` sta al posto del percorso.
+    /// La sorgente parte subito e si ferma quando la clip si butta.
+    pub fn prepare_live(&self, label: &Path, source: Box<dyn LiveSource>) -> Result<Prepared> {
+        let player = Player::open_live(label, source, self.inner.format, self.on_player())?;
         Ok(Prepared {
             player,
             end_action: EndAction::Hold,

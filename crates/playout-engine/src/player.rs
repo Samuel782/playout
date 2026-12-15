@@ -20,6 +20,7 @@ use playout_core::slides::Slides;
 
 use crate::bus;
 use crate::deck::Deck;
+use crate::live::{Live, LiveSource};
 use crate::output::{AUDIO_CAPS, audio_producer, raw_caps};
 
 const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif"];
@@ -58,6 +59,8 @@ pub(crate) struct Player {
     timing: Timing,
     /// Solo per le slide.
     deck: Option<Deck>,
+    /// Solo per le sorgenti live (pagine web).
+    live: Option<Live>,
 }
 
 /// Posizione e durata di un player, interrogabili senza tenere il lock del canale.
@@ -209,6 +212,7 @@ impl Player {
                 segment,
             },
             deck: None,
+            live: None,
         };
         player.preroll()?;
         if !segment.is_whole() {
@@ -245,14 +249,46 @@ impl Player {
                 segment: Segment::default(),
             },
             deck: Some(deck),
+            live: None,
         };
         player.preroll()?;
         Ok(player)
     }
 
-    /// Ha una timeline: si può mettere in pausa e saltare a un punto. I deck no.
+    /// Come [`Player::open`], per una sorgente live. `label` (un indirizzo) sta al posto
+    /// del percorso, per eventi e stato. Una pipeline live non fa preroll: resta in pausa
+    /// con la sorgente già avviata, e parte al take.
+    pub(crate) fn open_live(
+        label: &Path,
+        source: Box<dyn LiveSource>,
+        format: OutputFormat,
+        on_msg: impl Fn(u64, PlayerMsg) + Send + 'static,
+    ) -> Result<Self> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let producer = format!("playout-clip-{id}");
+        let (live, pipeline) = Live::open(&producer, source, format)?;
+        bus::spawn(format!("player-{id}-bus"), &pipeline, move |msg| {
+            if let gst::MessageView::Error(e) = msg.view() {
+                on_msg(id, PlayerMsg::Error(bus::text(&e.error(), e.debug())))
+            }
+        })?;
+        Ok(Self {
+            id,
+            path: label.to_path_buf(),
+            timing: Timing {
+                pipeline,
+                is_image: true,
+                segment: Segment::default(),
+            },
+            deck: None,
+            live: Some(live),
+        })
+    }
+
+    /// Ha una timeline: si può mettere in pausa e saltare a un punto. I deck e le sorgenti
+    /// live no.
     pub(crate) fn has_timeline(&self) -> bool {
-        self.deck.is_none()
+        self.deck.is_none() && self.live.is_none()
     }
 
     pub(crate) fn deck(&self) -> Option<&Deck> {
