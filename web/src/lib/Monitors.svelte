@@ -77,7 +77,7 @@
     {/if}
   </div>
 </div>
-{#if !pb.slide}
+{#if !pb.on_air || pb.can_seek}
   <div
     class="bar"
     role="slider"

@@ -14,6 +14,10 @@ on_air: string | null,
  */
 cued: string | null, position_ms: number | null, duration_ms: number | null, paused: boolean, black: boolean, 
 /**
+ * Quello in onda si mette in pausa e si sposta a un punto: non vale per le slide.
+ */
+can_pause: boolean, can_seek: boolean, 
+/**
  * Le slide in onda, se quello in onda è un deck.
  */
 slide: Slide | null, 

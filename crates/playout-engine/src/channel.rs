@@ -90,6 +90,10 @@ pub struct Status {
     pub duration: Option<Duration>,
     pub paused: bool,
     pub black: bool,
+    /// La clip in onda si mette in pausa. Falso senza clip in onda.
+    pub can_pause: bool,
+    /// Nella clip in onda si salta a un punto. Falso senza clip in onda.
+    pub can_seek: bool,
     /// Pagina (da 0) e totale, se in onda ci sono slide.
     pub slide: Option<(usize, usize)>,
 }
@@ -271,8 +275,8 @@ impl Channel {
     pub fn pause(&self) -> Result<()> {
         let mut st = self.inner.lock();
         let clip = st.current.as_ref().context("nessuna clip in onda")?;
-        if clip.player.deck().is_some() {
-            bail!("le slide non si mettono in pausa");
+        if !clip.player.has_timeline() {
+            bail!("questo contributo non si mette in pausa");
         }
         clip.player.pause()?;
         st.paused = true;
@@ -283,8 +287,8 @@ impl Channel {
     pub fn seek(&self, position: Duration) -> Result<()> {
         let st = self.inner.lock();
         let clip = st.current.as_ref().context("nessuna clip in onda")?;
-        if clip.player.deck().is_some() {
-            bail!("nelle slide si cambia pagina, non posizione");
+        if !clip.player.has_timeline() {
+            bail!("in questo contributo non si salta a un punto");
         }
         clip.player.seek(position)
     }
@@ -293,9 +297,9 @@ impl Channel {
     pub fn black(&self) -> Result<()> {
         let mut st = self.inner.lock();
         st.cut_to_black(&self.inner.output);
-        // Le slide non si fermano: in nero si può già cambiare pagina.
+        // Senza timeline (slide) non c'è niente da fermare: in nero si può già cambiare pagina.
         if let Some(clip) = &st.current
-            && clip.player.deck().is_none()
+            && clip.player.has_timeline()
         {
             clip.player.pause()?;
             st.paused = true;
@@ -349,6 +353,8 @@ impl Channel {
             cued: st.cued.as_ref().map(|c| c.player.path.clone()),
             paused: st.paused,
             black: st.black,
+            can_pause: st.has_timeline(),
+            can_seek: st.has_timeline(),
             slide: st.slide(),
             ..Status::default()
         };
@@ -377,6 +383,13 @@ impl State {
     fn deck(&self) -> Result<&Deck> {
         let clip = self.current.as_ref().context("nessuna clip in onda")?;
         clip.player.deck().context("in onda non ci sono slide")
+    }
+
+    /// C'è una clip in onda con la timeline (pausa e seek).
+    fn has_timeline(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| c.player.has_timeline())
     }
 
     fn slide(&self) -> Option<(usize, usize)> {

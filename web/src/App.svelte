@@ -55,9 +55,9 @@
       " ": () => server.run({ cmd: "take" }),
       n: () => server.run({ cmd: "next" }),
       Escape: () => server.run({ cmd: "stop" }),
-      // Le slide non si mettono in pausa: P serve solo a tornare dal nero (e se non sono in
-      // nero non fa niente, anche quando lo stato non è ancora arrivato).
-      p: () => server.run({ cmd: pb.slide || pb.paused || pb.black ? "resume" : "pause" }),
+      // Dove non c'è pausa (slide) P serve solo a tornare dal nero, e se non si è in nero
+      // non fa niente, anche quando lo stato non è ancora arrivato.
+      p: () => server.run({ cmd: !pb.can_pause || pb.paused || pb.black ? "resume" : "pause" }),
       b: () => server.run({ cmd: "black" }),
       ArrowDown: () => select(at + 1),
       ArrowUp: () => select(at < 0 ? list.length - 1 : at - 1),

@@ -92,6 +92,11 @@ export function itemDuration(it: Item, m: Media | undefined): number | null {
   return (it.out_ms ?? full) - (it.in_ms ?? 0);
 }
 
+/** Il contributo ha una timeline (durata, in/out, fine, volume)? Le slide no. */
+export function hasTimeline(m: Media | undefined): boolean {
+  return m?.info?.kind !== "pdf";
+}
+
 /** La colonna durata: per immagini e slide non c'è un tempo. */
 export function lengthLabel(m: Media | undefined, ms: number | null | undefined): string {
   if (m?.info?.kind === "image") return "img";

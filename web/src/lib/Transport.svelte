@@ -13,7 +13,7 @@
   {#if pb.paused || pb.black}
     <button disabled={!pb.on_air} onclick={() => server.run({ cmd: "resume" })}>RIPRENDI <kbd>P</kbd></button>
   {:else}
-    <button disabled={!pb.on_air || !!pb.slide} onclick={() => server.run({ cmd: "pause" })}>PAUSA <kbd>P</kbd></button>
+    <button disabled={!pb.can_pause} onclick={() => server.run({ cmd: "pause" })}>PAUSA <kbd>P</kbd></button>
   {/if}
   <button disabled={pb.black} onclick={() => server.run({ cmd: "black" })}>NERO <kbd>B</kbd></button>
   <button class="stop" disabled={!pb.on_air} onclick={() => server.run({ cmd: "stop" })}>STOP <kbd>Esc</kbd></button>

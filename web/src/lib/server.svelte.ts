@@ -16,6 +16,8 @@ const IDLE: Playback = {
   duration_ms: null,
   paused: false,
   black: true,
+  can_pause: false,
+  can_seek: false,
   slide: null,
   auto_next: false,
 };

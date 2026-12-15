@@ -331,6 +331,8 @@ impl App {
             duration_ms: status.duration.map(ms),
             paused: status.paused,
             black: status.black,
+            can_pause: status.can_pause,
+            can_seek: status.can_seek,
             slide: self.slide(),
             auto_next: old.auto_next,
         };

@@ -453,6 +453,11 @@ async fn slide_dal_server() {
     let mut other = connect(&addr).await;
     let s = until(&mut other, "snapshot", |v| is(v, "snapshot")).await;
     assert_eq!(s["playback"]["slide"], json!({"page": 1, "pages": 3}));
+    assert_eq!(
+        s["playback"]["can_pause"], false,
+        "le slide non si mettono in pausa"
+    );
+    assert_eq!(s["playback"]["can_seek"], false);
 
     let page = |n: u64| move |v: &Value| is(v, "playback") && v["slide"]["page"] == n;
     ok(&mut ws, 4, json!({"cmd": "turn", "delta": 1})).await;

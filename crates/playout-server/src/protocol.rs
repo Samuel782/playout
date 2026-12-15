@@ -157,6 +157,9 @@ pub struct Playback {
     pub duration_ms: Option<u64>,
     pub paused: bool,
     pub black: bool,
+    /// Quello in onda si mette in pausa e si sposta a un punto: non vale per le slide.
+    pub can_pause: bool,
+    pub can_seek: bool,
     /// Le slide in onda, se quello in onda è un deck.
     pub slide: Option<Slide>,
     /// A fine clip si prepara da solo il contributo successivo.

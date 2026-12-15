@@ -250,6 +250,11 @@ impl Player {
         Ok(player)
     }
 
+    /// Ha una timeline: si può mettere in pausa e saltare a un punto. I deck no.
+    pub(crate) fn has_timeline(&self) -> bool {
+        self.deck.is_none()
+    }
+
     pub(crate) fn deck(&self) -> Option<&Deck> {
         self.deck.as_ref()
     }

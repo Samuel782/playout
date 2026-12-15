@@ -299,6 +299,11 @@ fn pausa_seek_e_nero() {
     for (name, s) in ch.sink_stats() {
         assert_eq!(s.dropped, 0, "{name}: nessun buffer scartato dal sink");
     }
+    let status = ch.status();
+    assert!(
+        status.can_pause && status.can_seek,
+        "una clip ha la timeline"
+    );
     ch.pause().unwrap();
     settle();
     let pos = ch.status().position.unwrap();
@@ -574,6 +579,11 @@ fn slide_avanti_indietro_e_nero() {
     settle();
     near(&px, 68, "prima pagina");
     assert_eq!(ch.status().slide, Some((0, 4)));
+    let status = ch.status();
+    assert!(
+        !status.can_pause && !status.can_seek,
+        "le slide non hanno timeline"
+    );
     ch.turn(1).unwrap();
     settle();
     near(&px, 128, "avanti");

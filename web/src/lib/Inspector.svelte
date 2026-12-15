@@ -3,7 +3,7 @@
   // contributo (inizio/fine, loop, volume, fine), info e preflight del media.
   import { server } from "./server.svelte";
   import { ui } from "./ui.svelte";
-  import { KIND_NAME, SYMBOL, fmt, itemDuration, parseTime, status } from "./rundown";
+  import { KIND_NAME, SYMBOL, fmt, hasTimeline, itemDuration, parseTime, status } from "./rundown";
   import type { Item } from "./types/Item";
   import type { Panel } from "./types/Panel";
   import type { Speaker } from "./types/Speaker";
@@ -13,6 +13,7 @@
   const speaker = $derived(row?.kind === "speaker" ? row.node : undefined);
   const it = $derived(row?.kind === "item" ? row.node : undefined);
   const m = $derived(row?.kind === "item" ? row.media : undefined);
+  const timeline = $derived(hasTimeline(m));
   const deck = $derived(m?.info?.kind === "pdf");
 
   const text = (v: string) => (v.trim() ? v.trim() : null);
@@ -109,7 +110,7 @@
         <span class={status(m)}>{SYMBOL[status(m)]}</span>
         {m?.file ?? it.media}
       </p>
-      {#if m?.info?.kind !== "image" && !deck}
+      {#if m?.info?.kind !== "image" && timeline}
         <div class="two">
           <label>
             Inizio
@@ -147,8 +148,8 @@
           />
         </label>
       {/if}
-      <!-- Un deck non finisce: non ha niente da regolare. -->
-      {#if !deck}
+      <!-- Senza timeline (un deck) non c'è una fine da regolare. -->
+      {#if timeline}
         <label>
           Alla fine
           <select
