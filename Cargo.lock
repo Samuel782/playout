@@ -3267,8 +3267,10 @@ dependencies = [
  "playout-engine",
  "playout-media",
  "playout-server",
+ "playout-web",
  "tao",
  "tokio",
+ "wry",
 ]
 
 [[package]]

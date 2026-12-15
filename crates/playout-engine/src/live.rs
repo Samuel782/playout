@@ -34,6 +34,13 @@ pub trait LiveSource: Send {
     fn start(&mut self, feed: LiveFeed) -> Result<()>;
 }
 
+/// Chi sa aprire una pagina web come sorgente live (la finestra e la cattura stanno nel
+/// programma che ospita il motore: CLI o app). `source` torna subito; la pagina si apre
+/// quando il motore avvia la sorgente.
+pub trait WebHost: Send + Sync {
+    fn source(&self, url: &str) -> Result<Box<dyn LiveSource>>;
+}
+
 #[derive(Default)]
 struct Seen {
     first: Mutex<bool>,

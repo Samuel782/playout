@@ -1,6 +1,7 @@
 mod project;
 mod run;
 mod serve;
+mod web;
 
 use std::path::PathBuf;
 

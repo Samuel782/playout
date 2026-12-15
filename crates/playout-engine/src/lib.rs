@@ -25,7 +25,7 @@ use gstreamer as gst;
 
 pub use channel::{Channel, ClipOptions, Event, Prepared, Status, native_handle};
 pub use health::{HealthReport, health_check, ndi_runtime};
-pub use live::{LiveFeed, LiveSource};
+pub use live::{LiveFeed, LiveSource, WebHost};
 pub use output::{ProgramStats, SinkStats};
 pub use outputs::{
     AudioDevice, AudioDeviceInfo, AudioLevels, AudioProbe, FrameProbe, JpegPreview, LEVEL_INTERVAL,

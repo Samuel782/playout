@@ -17,8 +17,10 @@ playout-core.workspace = true
 playout-engine.workspace = true
 playout-media.workspace = true
 playout-server.workspace = true
+playout-web.workspace = true
 tao.workspace = true
 tokio.workspace = true
+wry.workspace = true
 
 [lints]
 workspace = true

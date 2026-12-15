@@ -9,6 +9,7 @@ use playout_server::{Preview, Server};
 use tokio::sync::Notify;
 
 use crate::run::{self, OutputArgs, WindowArgs};
+use crate::web::Ui;
 
 #[derive(clap::Args)]
 pub struct ServeArgs {
@@ -66,7 +67,7 @@ pub fn serve(args: ServeArgs, config: &Config) -> Result<()> {
         }
     };
     let thread = server.spawn(listener, stop_on, move || {
-        let _ = proxy.send_event(());
+        let _ = proxy.send_event(Ui::Quit);
     });
 
     let mut thread = Some(thread);

@@ -13,11 +13,13 @@ use playout_core::Config;
 use playout_core::config::OutputFormat;
 use playout_engine::{
     AudioDevice, AudioLevels, Channel, ClipOptions, EndAction, Event, Ndi, OutputTarget, Status,
-    VideoProbe, VideoWindow,
+    VideoProbe, VideoWindow, WebHost,
 };
 use playout_media::pdf::{self, PdfDeck};
 use tao::dpi::LogicalSize;
 use tao::event::{Event as WinEvent, WindowEvent};
+
+use crate::web::{self, Ui, WebSlot};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
 use tao::window::{Fullscreen, Window, WindowBuilder};
 
@@ -116,6 +118,8 @@ const HELP: &str = "\
 Comandi:
   load <file> [black] [vol=0.8]
                         prepara una clip, un'immagine o un PDF (black = nero alla fine)
+  load <https://…>      prepara una pagina web (solo Mac; serve il permesso
+                        Registrazione schermo)
   next | prev           slide avanti / indietro
   page <n>              salta a una slide
   play                  manda in onda la clip pronta, o riprende dopo pausa/nero
@@ -273,6 +277,17 @@ fn cue(ch: &Channel, file: &Path, options: ClipOptions) -> Result<()> {
     }
 }
 
+/// Prepara un indirizzo web o un file.
+fn cue_any(ch: &Channel, web: &dyn WebHost, what: &str, options: ClipOptions) -> Result<()> {
+    if web::is_url(what) {
+        let source = web.source(what)?;
+        ch.install(ch.prepare_live(Path::new(what), source)?);
+        Ok(())
+    } else {
+        cue(ch, Path::new(what), options)
+    }
+}
+
 fn bench_one(ch: &Channel, events: &Receiver<Event>, file: &Path) -> Result<()> {
     while events.try_recv().is_ok() {}
     cue(ch, file, EndAction::Hold.into())?;
@@ -317,7 +332,8 @@ fn file_name(p: &Path) -> String {
 
 /// Uscita aperta: canale avviato, con la sua finestra (se c'è) e il loop degli eventi.
 pub struct Program {
-    pub event_loop: EventLoop<()>,
+    pub event_loop: EventLoop<Ui>,
+    format: OutputFormat,
     window: Option<Window>,
     pub channel: Channel,
     /// Nomi delle uscite, es. "finestra, NDI Playout".
@@ -333,8 +349,7 @@ pub fn open(
     config: &Config,
     extra: Vec<Box<dyn OutputTarget>>,
 ) -> Result<(Program, Receiver<Event>)> {
-    // L'evento utente `()` chiede l'uscita dal loop.
-    let event_loop = EventLoopBuilder::<()>::with_user_event().build();
+    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let win = if window.no_window {
         None
     } else {
@@ -358,6 +373,7 @@ pub fn open(
     channel.start()?;
     let program = Program {
         event_loop,
+        format,
         window: win,
         channel,
         labels: labels.join(", "),
@@ -366,30 +382,55 @@ pub fn open(
 }
 
 impl Program {
-    /// Gira il loop della finestra finché arriva l'evento utente `()` o si chiude la
-    /// finestra. `before_exit` si chiama prima di chiudere il canale.
+    /// Per aprire pagine web dal motore: la finestra sta nel loop di questo programma.
+    pub fn web_host(&self) -> Arc<dyn WebHost> {
+        web::Host::new(self.event_loop.create_proxy(), self.format)
+    }
+
+    /// Gira il loop della finestra finché arriva `Ui::Quit` o si chiude la finestra
+    /// d'uscita. `before_exit` si chiama prima di chiudere il canale.
     pub fn run_loop(self, mut before_exit: impl FnMut() + 'static) -> ! {
         let Self {
             event_loop,
+            format,
             window,
             channel,
             ..
         } = self;
         let mut channel = Some(channel);
-        event_loop.run(move |event, _, flow| {
+        let mut web_slot: Option<WebSlot> = None;
+        let proxy = event_loop.create_proxy();
+        let output_window = window.as_ref().map(Window::id);
+        event_loop.run(move |event, target, flow| {
             *flow = ControlFlow::Wait;
-            let quit = matches!(
-                event,
-                WinEvent::UserEvent(())
-                    | WinEvent::WindowEvent {
-                        event: WindowEvent::CloseRequested,
-                        ..
-                    }
-            );
+            let quit = match event {
+                WinEvent::UserEvent(Ui::Quit) => true,
+                // La finestra della pagina web non è l'uscita: chiuderla non esce.
+                WinEvent::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    window_id,
+                    ..
+                } => output_window == Some(window_id),
+                WinEvent::UserEvent(open @ Ui::OpenWeb { .. }) => {
+                    let size = (format.width, format.height);
+                    web::open_web(target, &proxy, &mut web_slot, size, open);
+                    false
+                }
+                WinEvent::UserEvent(Ui::WebLoaded(id)) => {
+                    web::web_loaded(&mut web_slot, id);
+                    false
+                }
+                WinEvent::UserEvent(Ui::CloseWeb(id)) => {
+                    web::close_web(&mut web_slot, id);
+                    false
+                }
+                _ => false,
+            };
             if quit && channel.is_some() {
                 before_exit();
                 // Prima il canale (usa la finestra), poi la finestra.
                 channel.take();
+                web_slot.take();
                 let _ = &window;
                 *flow = ControlFlow::Exit;
             }
@@ -419,29 +460,35 @@ pub fn run(args: RunArgs, config: &Config) -> Result<()> {
 
     let proxy = program.event_loop.create_proxy();
     let input = program.channel.clone();
+    let web = program.web_host();
     let first = args.file;
     std::thread::spawn(move || {
         // Il primo cue qui e non sul main thread: il preroll non deve bloccare la finestra.
         if let Some(file) = first
-            && let Err(e) = cue(&input, &file, EndAction::Hold.into())
+            && let Err(e) = cue_any(
+                &input,
+                web.as_ref(),
+                &file.to_string_lossy(),
+                EndAction::Hold.into(),
+            )
         {
             eprintln!("! {e:#}");
         }
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            match execute(&input, &vu, line.trim()) {
+            match execute(&input, web.as_ref(), &vu, line.trim()) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::Quit) => break,
                 Err(e) => eprintln!("! {e:#}"),
             }
         }
-        let _ = proxy.send_event(());
+        let _ = proxy.send_event(Ui::Quit);
     });
 
     program.run_loop(|| {})
 }
 
-fn build_window(target: &EventLoopWindowTarget<()>, args: &WindowArgs) -> Result<Window> {
+fn build_window(target: &EventLoopWindowTarget<Ui>, args: &WindowArgs) -> Result<Window> {
     let monitor = match args.screen {
         Some(i) => Some(
             target
@@ -473,14 +520,14 @@ enum Flow {
     Quit,
 }
 
-fn execute(ch: &Channel, vu: &AtomicBool, line: &str) -> Result<Flow> {
+fn execute(ch: &Channel, web: &dyn WebHost, vu: &AtomicBool, line: &str) -> Result<Flow> {
     let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
     let rest = rest.trim();
     match cmd {
         "" => {}
         "load" => {
             let (path, options) = parse_load(rest)?;
-            cue(ch, &PathBuf::from(unquote(path)), options)?;
+            cue_any(ch, web, &unquote(path), options)?;
         }
         "vol" => ch.set_volume(parse_volume(rest)?)?,
         "master" => ch.set_master_volume(parse_volume(rest)?),
