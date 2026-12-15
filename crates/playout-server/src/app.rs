@@ -1,6 +1,7 @@
 //! Stato autoritativo: progetto, riproduzione e canale. Tutti i client vedono questo.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
@@ -28,8 +29,14 @@ pub(crate) struct App {
     pub dir: PathBuf,
     channel: Channel,
     state: Mutex<State>,
-    /// I comandi del canale passano uno alla volta: un cue lento non si mescola a un take.
+    /// I comandi del canale passano uno alla volta. Si tiene per poco: un cue apre la clip
+    /// prima, senza lock, e lo prende solo per installarla.
     playback: Mutex<()>,
+    /// Cresce a ogni cue: se ne parte uno nuovo mentre un vecchio si apre, vince il nuovo.
+    cue_generation: AtomicU64,
+    /// Nei test: il prossimo cue, aperta la clip, aspetta qui (un cue lento).
+    #[cfg(test)]
+    pub(crate) cue_gate: Mutex<Option<Arc<crate::testing::Gate>>>,
     /// Un ingest alla volta: due upload con lo stesso nome non prendono lo stesso file.
     ingest: Mutex<()>,
     pub events: broadcast::Sender<Utf8Bytes>,
@@ -60,6 +67,9 @@ impl App {
                 playback: Playback::default(),
             }),
             playback: Mutex::new(()),
+            cue_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            cue_gate: Mutex::new(None),
             ingest: Mutex::new(()),
             events: broadcast::channel(QUEUE).0,
             preview,
@@ -101,7 +111,7 @@ impl App {
     pub fn execute(&self, command: Command) -> Result<Option<Id>> {
         let ch = &self.channel;
         match command {
-            Command::Cue { item } => self.play(|| self.cue(&item)),
+            Command::Cue { item } => self.cue(&item).map(none),
             Command::Take => self.play(|| {
                 ch.take()?;
                 let mut st = self.state();
@@ -155,7 +165,7 @@ impl App {
                     Ok(p.add_item(&speaker, media)?.id.clone())
                 })
                 .map(Some),
-            Command::Next => self.play(|| self.cue_next()),
+            Command::Next => self.cue_next().map(none),
             Command::AutoNext { on } => self.play(|| {
                 self.state().playback.auto_next = on;
                 Ok(())
@@ -283,7 +293,11 @@ impl App {
         })
     }
 
+    /// Prepara il contributo. Aprire la clip può richiedere secondi (un disco lento, una
+    /// pagina web): si fa senza lock, così nero e stop non aspettano. Il lock dei comandi
+    /// serve solo per installarla, e lì si ricontrolla che il cue sia ancora quello giusto.
     fn cue(&self, item: &str) -> Result<()> {
+        let generation = self.cue_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (path, options, slides) = {
             let st = self.state();
             let p = &st.project;
@@ -306,13 +320,30 @@ impl App {
                 .is_some_and(|i| i.kind == MediaKind::Pdf);
             (project::media_path(&self.dir, media), options, slides)
         };
-        if slides {
+        let prepared = if slides {
             let deck = PdfDeck::open(&path)?;
-            self.channel.cue_deck(&path, Box::new(deck))?;
+            self.channel.prepare_deck(&path, Box::new(deck))?
         } else {
-            self.channel.cue(&path, options)?;
+            self.channel.prepare(&path, options)?
+        };
+        #[cfg(test)]
+        {
+            let gate = lock(&self.cue_gate).take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
         }
+        // `prepared` si butta dopo il lock: chiudere una pipeline può richiedere tempo.
+        let _one = lock(&self.playback);
+        if self.cue_generation.load(Ordering::SeqCst) != generation {
+            bail!("un cue più recente ha preso il posto di questo");
+        }
+        if self.state().project.item(item).is_none() {
+            bail!("il contributo è stato tolto mentre si preparava");
+        }
+        self.channel.install(prepared);
         self.state().playback.cued = Some(item.into());
+        self.refresh_playback();
         Ok(())
     }
 
@@ -405,11 +436,11 @@ fn forward(app: &Weak<App>, events: Receiver<Event>) {
                 app.publish(&Msg::Ended {
                     item: item.as_deref(),
                 });
-                let _one = lock(&app.playback);
                 let auto = {
                     let pb = &app.state().playback;
                     pb.auto_next && pb.cued.is_none()
                 };
+                // Il cue si apre senza lock (e si aggiorna da solo); poi si rilegge lo stato.
                 if auto && let Err(e) = app.cue_next() {
                     let message = format!("{e:#}");
                     app.publish(&Msg::ClipError {
@@ -417,6 +448,7 @@ fn forward(app: &Weak<App>, events: Receiver<Event>) {
                         message: &message,
                     });
                 }
+                let _one = lock(&app.playback);
                 app.refresh_playback();
             }
             Event::Error { message, .. } => {
@@ -471,4 +503,80 @@ fn none(_: ()) -> Option<Id> {
 /// Lock anche dopo un panic di un altro thread: lo stato resta usabile.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::testing::{Gate, app};
+
+    /// Esegue un cue su un thread: con un cancello armato resta lì finché non si apre.
+    fn cue_on_thread(app: &Arc<App>, item: &str) -> std::thread::JoinHandle<Result<Option<Id>>> {
+        let (app, item) = (app.clone(), item.to_owned());
+        std::thread::spawn(move || app.execute(Command::Cue { item }))
+    }
+
+    fn arm(app: &App) -> Arc<Gate> {
+        let gate = Gate::closed();
+        *lock(&app.cue_gate) = Some(gate.clone());
+        gate
+    }
+
+    fn cued(app: &App) -> Option<Id> {
+        app.state().playback.cued.clone()
+    }
+
+    #[test]
+    fn nero_e_stop_non_aspettano_un_cue_lento() {
+        let (app, [a, b, _]) = app("lento");
+        app.execute(Command::Cue { item: a.clone() }).unwrap();
+        app.execute(Command::Take).unwrap();
+        let gate = arm(&app);
+        let slow = cue_on_thread(&app, &b);
+        gate.arrived();
+
+        // Con il cue lento ancora in corso, nero e stop passano subito.
+        let t0 = Instant::now();
+        app.execute(Command::Black).unwrap();
+        assert!(app.state().playback.black);
+        app.execute(Command::Stop).unwrap();
+        assert!(app.state().playback.on_air.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+
+        gate.open();
+        slow.join().unwrap().unwrap();
+        assert_eq!(cued(&app), Some(b), "finito di aprirsi, il cue è pronto");
+    }
+
+    #[test]
+    fn un_cue_piu_recente_vince() {
+        let (app, [a, b, _]) = app("recente");
+        let gate = arm(&app);
+        let old = cue_on_thread(&app, &a);
+        gate.arrived();
+        // Il cancello è già stato preso dal primo cue: il secondo non aspetta.
+        app.execute(Command::Cue { item: b.clone() }).unwrap();
+
+        gate.open();
+        let err = old.join().unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("più recente"), "{err:#}");
+        assert_eq!(cued(&app), Some(b), "resta il cue più recente");
+    }
+
+    #[test]
+    fn il_contributo_tolto_durante_il_cue() {
+        let (app, [a, ..]) = app("tolto");
+        let gate = arm(&app);
+        let slow = cue_on_thread(&app, &a);
+        gate.arrived();
+        // Non è ancora né pronto né in onda: togliere il contributo è permesso.
+        app.execute(Command::Remove { node: a }).unwrap();
+
+        gate.open();
+        let err = slow.join().unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("tolto"), "{err:#}");
+        assert_eq!(cued(&app), None);
+    }
 }

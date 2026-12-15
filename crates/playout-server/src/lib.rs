@@ -16,6 +16,8 @@ mod app;
 mod http;
 mod preview;
 pub mod protocol;
+#[cfg(test)]
+mod testing;
 mod ui;
 mod ws;
 

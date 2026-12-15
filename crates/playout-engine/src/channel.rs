@@ -98,6 +98,12 @@ pub struct Status {
     pub slide: Option<(usize, usize)>,
 }
 
+/// Una clip aperta, non ancora fra le pronte: vedi [`Channel::prepare`].
+pub struct Prepared {
+    player: Player,
+    end_action: EndAction,
+}
+
 struct Clip {
     player: Player,
     end_action: EndAction,
@@ -182,6 +188,14 @@ impl Channel {
     /// Prepara una clip (video o immagine) per il take. Sostituisce quella già pronta.
     /// Posizione e durata in [`Status`] sono relative a inizio e fine della clip.
     pub fn cue(&self, path: &Path, options: impl Into<ClipOptions>) -> Result<()> {
+        let prepared = self.prepare(path, options)?;
+        self.install(prepared);
+        Ok(())
+    }
+
+    /// Apre una clip senza metterla fra le pronte: può richiedere secondi, quindi chi
+    /// comanda il canale lo fa senza tenere i suoi lock. La mette a posto [`Channel::install`].
+    pub fn prepare(&self, path: &Path, options: impl Into<ClipOptions>) -> Result<Prepared> {
         let o = options.into();
         let segment = Segment {
             start: o.start,
@@ -190,15 +204,29 @@ impl Channel {
         };
         let end_action = o.end_action;
         let player = Player::open(path, self.inner.format, o.volume, segment, self.on_player())?;
-        self.install_cued(player, end_action);
-        Ok(())
+        Ok(Prepared { player, end_action })
     }
 
     /// Prepara un deck di slide sulla prima pagina. `path` è il file, per eventi e stato.
     pub fn cue_deck(&self, path: &Path, slides: Box<dyn Slides>) -> Result<()> {
-        let player = Player::open_deck(path, slides, self.inner.format, self.on_player())?;
-        self.install_cued(player, EndAction::Hold);
+        let prepared = self.prepare_deck(path, slides)?;
+        self.install(prepared);
         Ok(())
+    }
+
+    /// Come [`Channel::prepare`], per un deck.
+    pub fn prepare_deck(&self, path: &Path, slides: Box<dyn Slides>) -> Result<Prepared> {
+        let player = Player::open_deck(path, slides, self.inner.format, self.on_player())?;
+        Ok(Prepared {
+            player,
+            end_action: EndAction::Hold,
+        })
+    }
+
+    /// Mette la clip aperta con `prepare` al posto di quella pronta.
+    pub fn install(&self, prepared: Prepared) {
+        let Prepared { player, end_action } = prepared;
+        self.install_cued(player, end_action);
     }
 
     /// Porta al canale i messaggi di un player, finché il canale esiste.

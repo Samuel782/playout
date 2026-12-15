@@ -129,9 +129,19 @@ pub enum Command {
 }
 
 impl Command {
-    /// I cambi di pagina non aspettano i comandi in coda (vedi `ws`).
-    pub(crate) fn is_slide(&self) -> bool {
-        matches!(self, Command::Turn { .. } | Command::Page { .. })
+    /// Comandi che non aspettano quelli in coda (vedi `ws`): un cue lento non ferma il
+    /// nero, lo stop e le slide in onda.
+    pub(crate) fn is_fast(&self) -> bool {
+        matches!(
+            self,
+            Command::Turn { .. } | Command::Page { .. } | Command::Black | Command::Stop
+        )
+    }
+
+    /// Comandi che portano qualcosa in onda: un nero o uno stop arrivati dopo, mentre
+    /// aspettano in coda, li annullano.
+    pub(crate) fn is_on_air(&self) -> bool {
+        matches!(self, Command::Take | Command::Resume)
     }
 }
 
@@ -228,9 +238,13 @@ mod tests {
     fn comandi_delle_slide() {
         let read = |json| serde_json::from_str::<Request>(json).unwrap().command;
         let turn = read(r#"{"cmd":"turn","delta":-1}"#);
-        assert!(matches!(turn, Command::Turn { delta: -1 }) && turn.is_slide());
+        assert!(matches!(turn, Command::Turn { delta: -1 }) && turn.is_fast());
         let page = read(r#"{"id":3,"cmd":"page","page":7}"#);
-        assert!(matches!(page, Command::Page { page: 7 }) && page.is_slide());
-        assert!(!read(r#"{"cmd":"next"}"#).is_slide());
+        assert!(matches!(page, Command::Page { page: 7 }) && page.is_fast());
+        assert!(!read(r#"{"cmd":"next"}"#).is_fast());
+        // Nero e stop sono veloci; take e ripresa si annullano se arrivano dopo.
+        assert!(read(r#"{"cmd":"black"}"#).is_fast() && read(r#"{"cmd":"stop"}"#).is_fast());
+        assert!(read(r#"{"cmd":"take"}"#).is_on_air() && read(r#"{"cmd":"resume"}"#).is_on_air());
+        assert!(!read(r#"{"cmd":"take"}"#).is_fast() && !read(r#"{"cmd":"black"}"#).is_on_air());
     }
 }
