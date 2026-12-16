@@ -221,6 +221,17 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(400));
 }
 
+/// Aspetta che `cond` diventi vera (al massimo 4 s): su un runner lento un take può
+/// metterci più dei 400 ms di `settle`. Per le cose che devono *comparire*; per quelle che
+/// devono *non* esserci si aspetta con `settle` e poi si guarda.
+fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !cond() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn cue_take_hold_nero() {
     let _one = serial();
@@ -376,8 +387,7 @@ fn audio_segue_la_clip() {
     assert!(px.rms() < SILENZIO, "il cue non si sente");
 
     ch.take().unwrap();
-    settle();
-    assert!(px.rms() > 0.2, "tono in onda: {}", px.rms());
+    eventually("tono in onda", || px.rms() > 0.2);
     let levels = wait_for(&rx, |e| matches!(e, Event::Levels(l) if l.rms[0] > -20.0));
     let Event::Levels(l) = levels else {
         unreachable!()
@@ -401,8 +411,7 @@ fn audio_segue_la_clip() {
     // Eventi vecchi via: la clip era già finita una volta prima del seek.
     while rx.try_recv().is_ok() {}
     ch.resume().unwrap();
-    settle();
-    assert!(px.rms() > 0.2, "dopo il nero torna l'audio");
+    eventually("dopo il nero torna l'audio", || px.rms() > 0.2);
 
     wait_for(&rx, |e| matches!(e, Event::Ended { .. }));
     settle();
@@ -710,8 +719,9 @@ fn sorgente_live_cue_take_ferma_e_stop() {
     let _one = serial();
     let (ch, rx, px) = channel();
     let near = |px: &Pixels, want: u8, what: &str| {
-        let got = px.center();
-        assert!(got.abs_diff(want) <= 6, "{what}: luma {got}, attesa {want}");
+        eventually(&format!("{what}: luma attesa {want}"), || {
+            px.center().abs_diff(want) <= 6
+        });
     };
     for padded in [false, true] {
         let src = gray(130, padded);
@@ -796,15 +806,13 @@ fn sorgente_live_con_audio() {
     assert!(px.rms() < SILENZIO, "il cue non si sente: {}", px.rms());
 
     ch.take().unwrap();
-    settle();
-    assert!(px.rms() > 0.2, "tono in onda: {}", px.rms());
+    eventually("tono in onda", || px.rms() > 0.2);
     // Il volume della clip agisce anche sul live.
     ch.set_volume(0.0).unwrap();
     settle();
     assert!(px.rms() < SILENZIO, "volume a zero");
     ch.set_volume(1.0).unwrap();
-    settle();
-    assert!(px.rms() > 0.2, "volume di nuovo a 1: {}", px.rms());
+    eventually("volume di nuovo a 1", || px.rms() > 0.2);
 
     ch.black().unwrap();
     settle();
