@@ -46,7 +46,7 @@ Principi:
 - **Un solo stato autoritativo** sul server: i client mandano comandi e ricevono eventi o
   snapshot. In questo modo più operatori vedono sempre la stessa cosa.
 - **Uscite come plugin** dietro un trait comune: si aggiungono senza toccare il motore.
-- **Cartella progetto portabile**: `progetto.playout/` contiene `project.json` (o SQLite),
+- **Cartella progetto portabile**: `progetto.playout/` contiene `project.json`,
   `media/`, `thumbs/` e `cache/`.
 
 ### Struttura del workspace Cargo
@@ -57,8 +57,8 @@ crates/
   playout-engine/    # pipeline GStreamer, output, audio
   playout-media/     # ingest: Discoverer, miniature, preflight; poi pdfium, conversioni
   playout-web/       # webview di sistema (wry) + cattura finestra, sezioni, pulizia, YouTube/Vimeo
-  playout-gfx/       # renderer grafiche
-  playout-obs/       # integrazione OBS
+  playout-gfx/       # renderer grafiche (da fare, Fase 11)
+  playout-obs/       # integrazione OBS (da fare, Fase 9)
   playout-server/    # API HTTP/WS, stato condiviso; poi sessioni operatori e ruoli
 apps/
   playout-desktop/   # app Tauri (avvia il server in-process + UI)
@@ -102,8 +102,8 @@ Evento
   La finestra resta sullo schermo, sotto le altre o dietro l'uscita fullscreen: fuori dallo
   schermo WebKit smette di disegnare. Binding macOS con `objc2` (niente ponti Swift).
   Non distribuiamo nessun motore web: niente peso aggiunto, aggiornamenti a carico del
-  sistema. Tutto sta dietro un trait `WebRenderer`, così in futuro si possono aggiungere
-  Servo o CEF senza toccare il resto.
+  sistema. Il motore vede solo i trait `WebHost` e `LiveSource`, così in futuro si possono
+  aggiungere Servo o CEF senza toccare il resto.
 - **Server**: `axum` + `tokio`, messaggi JSON tipizzati e condivisi con il frontend
   (generazione dei tipi TS con `ts-rs` o `specta`).
 - **UI**: Tauri 2 + Svelte. La stessa UI web è servita anche dal server per gli operatori remoti.
@@ -114,316 +114,164 @@ Evento
 
 ## Fasi
 
-Ogni fase si chiude con qualcosa di **provabile**. Si procede una fase alla volta.
+Ogni passo si chiude con qualcosa di **provabile** e con un commit suo. Si procede un passo
+alla volta. Segni: ✅ fatto · 🌿 fatto su un ramo, da unire · ⬜ da fare · 🐞 difetto · 🔍 da controllare ·
+🎯 traguardo della fase.
 
-### Fase 0 — Fondamenta *(fatta: CI verde su macOS e Windows)*
-- Workspace Cargo, lint (clippy, rustfmt), logging (`tracing`), configurazione.
-- Installazione GStreamer (Mac: pkg ufficiale o brew; Windows: MSVC runtime + devel).
-- CI GitHub Actions su macOS e Windows (build + test).
-- Prova webview e cattura: una pagina (con audio, es. YouTube) aperta con `wry` e catturata
-  a 50 fps su Mac e Windows, con la finestra nascosta alla vista dell'operatore.
-- ✅ *Fatto quando:* `cargo build` passa su entrambe le piattaforme e un test GStreamer
-  "videotestsrc" gira in CI.
-- *Risultati della prova su Mac (6/12/2026):* cattura a 48 fps con schermo a 60 Hz, buco
-  massimo ~25 ms, anche con la finestra coperta da un'altra. Audio WebAudio catturato con il
-  process tap. Fuori schermo la pagina va in pausa (0 fps); con opacità quasi zero la
-  trasparenza finisce nei frame. Aperti: livello audio misurato più basso del previsto
-  (-47 contro -23 dBFS, da calibrare), audio su Windows, prova con YouTube.
+Com'è costruito il già fatto, e le misure: [docs/note-tecniche.md](docs/note-tecniche.md).
 
-### Fase 1 — Motore minimo *(fatta su Mac; Windows da provare su hardware vero)*
-- `playout-engine`: un canale di program con video e immagini, su una finestra fullscreen
-  sullo schermo scelto.
-- Comandi: load / play / pause / stop / seek, hold dell'ultimo frame, nero.
-- Formato di uscita fisso per sala (es. 1080p50, 2160p50) con scaling e letterbox automatici.
-- `playout-cli` per pilotarlo da terminale.
-- ✅ *Fatto quando:* un MP4/MOV (H.264, HEVC, ProRes) va in onda fullscreen fluido a 1080p e 4K.
-- *Com'è fatto:* una pipeline di uscita sempre accesa (nero live + `compositor` + sink) e una
-  pipeline per clip (`uridecodebin3` → scala con letterbox → `intersink`). L'uscita legge il
-  program con `intersrc`, che cambia producer al take: così il cue prepara la clip
-  successiva mentre l'altra è in onda e il taglio è netto. Il nero è l'alpha del pad del
-  program; l'hold viene da sé, perché il compositor ripete l'ultimo frame.
-- *Da sapere:*
-  - `intersrc` lascia i timestamp del player: l'uscita li riporta al proprio tempo (stesso
-    orologio di sistema per tutte le pipeline). Senza, il sink vero scarta tutto per QoS.
-  - Un `intersink` appena creato cancella le iscrizioni al producer `default` (plugin 0.15):
-    l'uscita parte con un nome suo.
-- *Misure su Mac M2 (6/12/2026, `playout bench`):* tutte le clip di prova (H.264, HEVC,
-  ProRes; 1080p50, 2160p50, 4:3 a 25p, PNG, JPG) vanno a ritmo pieno sia in uscita 1080p50
-  sia 2160p50, senza frame scartati. Buco massimo di solito 24–30 ms, qualche picco a
-  50–90 ms all'avvio in 4K. 4K nativo con decodifica hardware: ~0,2 core; upscale da 1080p a
-  4K: ~1,2 core (scaling su CPU). In finestra (`glimagesink`) 4K a ~48 fps, 0 scartati.
-- *Aperti:* prova fullscreen su schermo esterno/HDMI da parte dell'operatore; Windows
-  (`d3d11videosink` su HWND) mai provato su hardware; l'audio delle clip è scartato fino
-  alla Fase 2 (fatto); frame rate frazionari (29,97/59,94) non ancora gestiti nel formato.
+### Ordine proposto
 
-### Fase 2 — Uscite NDI e audio *(fatta su Mac, provata con OBS; Windows da provare)*
-- Trait `Output`; uscita NDI (video + audio); uscita audio su device con selezione dei canali.
-- Metering audio (VU) esposto come eventi.
-- ✅ *Fatto quando:* OBS riceve la sorgente NDI con audio e lo stesso audio esce dalla
-  scheda fisica, in sync.
-- *Com'è fatto:* l'audio delle clip va all'uscita con un secondo `intersink` (`<clip>-audio`)
-  e entra in un `audiomixer` su silenzio live (48 kHz, F32, stereo), come il video nel
-  compositor. Il take cambia insieme video e audio; nero e hold sono silenzio. Dopo
-  compositor e mixer ci sono due `tee`: ogni uscita (`OutputTarget`) aggancia il suo bin
-  (`VideoWindow`, `Ndi`, `AudioDevice`, probe per i test). NDI usa `ndisinkcombiner`, che
-  mette in ogni frame l'audio dello stesso intervallo. La scheda audio smista sinistro e
-  destro sui canali scelti con la matrice di `audioconvert`. `level` manda `Event::Levels`
-  ogni 50 ms. Volume per clip e master.
-- *Da sapere:*
-  - Un solo orologio (quello di sistema) per uscita e player; la scheda audio gli va dietro.
-  - Su macOS il plugin NDI non trova da solo il runtime in `/usr/local/lib`: il motore
-    imposta `NDI_RUNTIME_DIR_V6`.
-  - Il ramo audio del player nasce solo se la clip ha audio: un sink senza dati bloccherebbe
-    il preroll.
-  - L'audio si apre subito al take, il video al primo frame nuovo: così l'inizio dell'audio
-    non si perde.
-  - Dal comando all'uscita passano ~150 ms (latenza della pipeline di uscita).
-- *Misure su Mac M2 (7/12/2026):* scarto A/V nei probe sotto un frame; via NDI (ricevitore
-  nello stesso processo) ~3 ms. Costo NDI: ~0,5 core a 1080p50, ~0,7 core a 2160p50, 0 frame
-  scartati.
-- *Aperti:* prova con una scheda multicanale vera; allineamento scheda/NDI in
-  sala (`offset_ms`); Windows (`wasapi2sink`, NDI) mai provato su hardware.
+1. Chiudere la sezione di pagina (7.4, 7.5) e unire il ramo.
+2. Difetti delle pagine web (F1).
+3. YouTube e Vimeo (7.10, 7.11), poi il resto della Fase 7.
+4. Controllo delle pagine dalla regia (7b).
+5. Difetti di regia e slide (F2, F3) e uscita (F4).
+6. **Windows (W)** prima di andare avanti: non è mai stato provato su hardware.
+7. Fasi 8–14.
 
-### Fase 3 — Progetto, ingest e preflight *(fatta su Mac)*
-- Modello dati completo in `playout-core` e persistenza della cartella progetto.
-- Ingest: copia dei media nel progetto, probe, miniature, controllo preflight (codec,
-  risoluzione, VFR, audio assente/mono, durata) con stati ok / avviso / errore.
-- ✅ *Fatto quando:* si crea un evento con sale, panel e relatori da CLI e i media vengono
-  verificati.
-- *Com'è fatto:* `playout-core` ha il modello (`Project` → `Room` → `Session` → `Panel` →
-  `Speaker` → `Item`, più la libreria `Media`) e le regole di preflight, funzioni pure senza
-  GStreamer. `project.json` ha un campo `version`; si salva su un file temporaneo e poi si
-  rinomina. Id casuali di 6 caratteri. Il nuovo crate `playout-media` copia il file
-  (`.part`, poi rinomina), legge le info con `Discoverer` e fa la miniatura con `playbin`
-  al 10% della durata: decodifica un frame vero, quindi se fallisce il media è in errore.
-  Un contributo punta a un media; lo stesso file (stessi byte) si copia una volta sola.
-  `EndAction` ora sta nel core e il motore la usa da lì.
-- *Da sapere:*
-  - Il preflight confronta i media con il formato del progetto (`format`), non con la
-    configurazione della macchina.
-  - Il frame rate va bene se uno è multiplo dell'altro (25 su 50, 50 su 25); 29.97 su 50
-    è un avviso. Le immagini non hanno regole di durata, frame rate o audio.
-  - `project preflight` rilegge e ridecodifica solo i file cambiati o senza miniatura; per
-    gli altri ripassa le regole (dopo un cambio di formato è istantaneo).
-  - Le operazioni sul progetto (aggiunte, ricerche per id o nome, media non usati, conteggi)
-    stanno in `playout-core`: la CLI e il server della Fase 4 usano le stesse.
-  - Su macOS la copia usa `clonefile` (APFS): anche un 4K ProRes entra in meno di un secondo
-    se sta sullo stesso disco.
-- *Aperti:* niente comandi per togliere o spostare elementi (arrivano con la UI); copia in
-  parallelo; `run` non legge il progetto (lo fa `serve`, Fase 4).
+### Fasi 0–6: base *(usabili su Mac, nessuna completa al 100%)*
 
-### Fase 4 — Server di controllo *(fatta su Mac)*
-- `playout-server`: API WebSocket (comandi ed eventi) + HTTP (upload media, miniature).
-- Stato autoritativo, snapshot alla connessione, eventi incrementali.
-- ✅ *Fatto quando:* due client WS vedono lo stesso stato e la stessa riproduzione in tempo reale.
-- *Com'è fatto:* `playout-server` è una libreria (axum + tokio) che riceve un `Channel` già
-  aperto e il progetto; `playout serve` apre le uscite nel formato del progetto e fa girare
-  il server su un altro thread (su macOS la finestra resta sul main thread). Lo stato è
-  uno solo: progetto, revisione e riproduzione (contributo in onda e pronto, posizione,
-  pausa, nero). Ogni modifica salva `project.json` e manda il progetto intero a tutti
-  (pochi KB). La riproduzione si manda quando cambia, controllata 4 volte al secondo; i
-  livelli audio al massimo 10 volte al secondo. Un client che resta indietro riceve un
-  nuovo snapshot. Pagina di debug (ora su `/debug`) per provare dal browser.
-- *Da sapere:*
-  - I comandi girano su un thread a parte (il cue fa il preroll) e quelli del canale
-    passano uno alla volta: un take dato durante un cue aspetta il cue e manda in onda
-    quella clip.
-  - L'upload scrive il file a pezzi in `media/.upload-*.part`, poi lo sposta in `media/`
-    (stessi controlli di `add contributo`, compresi i doppioni). Lettura e miniatura
-    avvengono fuori dal lock: intanto gli altri comandi vanno avanti. Un ingest alla volta.
-  - Si ascolta su `127.0.0.1:<server_port>` (7480); `--lan` apre alla rete. Niente
-    autenticazione fino alla Fase 10.
-- *Aperti:* prova su Windows. (In/out e loop, tipi TypeScript, togliere e spostare,
-  avanzamento dell'upload: fatti nella Fase 5.)
+| Fase | Cosa c'è | Manca per il 100% |
+|---|---|---|
+| 0 Fondamenta | workspace, CI macOS e Windows, prova di cattura web su Mac | prova di cattura su Windows (W.4) e con YouTube (7.10); 48 fps misurati, non 50 (F1.4) |
+| 1 Motore | video e immagini, load/play/pause/stop/seek, nero, hold, 1080p e 4K | 29,97 e 59,94 (F4.2); fullscreen su schermo esterno (F4); Windows (W.1) |
+| 2 Uscite | NDI e scheda audio insieme, VU, provato con OBS | scheda multicanale vera (F4); Windows (W.2) |
+| 3 Progetto | modello dati, ingest, miniature, preflight | copia in parallelo |
+| 4 Server | WebSocket e HTTP, stato unico, `--lan` | Windows (W.3) |
+| 5 UI | rundown, preview/program, TAKE/NEXT/STOP, scorciatoie, trascina file, app Tauri | volume in onda (F2.5, F2.6), anteprima vera (F2.3), app su Windows e pacchetto (W.3, 13.3) |
+| 6 Slide PDF | deck in onda, avanti/indietro, griglia | «senza ritardi in 4K» non pieno: ~100 ms, fino a 460 nei salti (F4.1); deck veri (F3) |
 
-### Fase 5 — UI operatore
-- App Tauri: rundown ad albero (sessione → panel → relatore → contributi), drag & drop dei
-  file, preview/program, pulsanti TAKE/NEXT/STOP, timer del contributo (trascorso/rimanente).
-- Scorciatoie da tastiera per la regia.
-- ✅ *Fatto quando:* si gestisce un'intera sessione di prova solo dalla UI.
+### Fase 7 — Pagine web e YouTube *(in corso, solo Mac)*
 
-**Stato: fatta.**
-- *Motore:* in/out e loop del contributo (seek di segmento, re-seek senza flush a fine
-  giro); uscita `JpegPreview` per l'anteprima del program.
-- *Server:* `next` e `auto_next`, modifiche (`rename`, `set_*`, `remove`, `move`, rifiutati
-  sull'elemento in onda o pronto), `/program.mjpg`, comandi di un client in ordine. Tipi
-  TypeScript generati con ts-rs (la CI controlla che siano aggiornati).
-- *UI web* (Svelte 5, `web/`): servita dal server su `/`, la stessa nel browser e nell'app.
-- *App Tauri* (`apps/playout-desktop`): pagina iniziale (progetto, schermo, NDI, rete),
-  canale e server dentro l'app, finestra d'uscita nativa senza webview (se la UI si blocca
-  l'uscita continua). Chiudere la finestra principale chiude tutto.
-- *Aperti:* prova su Windows dell'app; pacchetto firmato; nomi degli schermi su macOS
-  (Tauri dà un numero); anteprima del preview (ora è la miniatura).
+🎯 *Fatta quando:* una sezione di una pagina e un video YouTube vanno in onda puliti, con audio
+e senza alcun elemento del browser, a 1080p e in 4K.
 
-### Fase 6 — Slide (PDF)
-- PDF → render alla risoluzione di uscita (anche 4K), cache delle pagine, avanti/indietro
-  istantaneo.
-- Solo PDF: PPTX e Keynote arrivano per ultimi (Fase 14). Nel frattempo si esporta il deck
-  in PDF a mano.
-- ✅ *Fatto quando:* un deck di 80 slide scorre senza ritardi in 4K.
+**Sezione di pagina**
+- ✅ **7.1** Pagina web come sorgente live: cue, take, stop, da CLI e dal progetto.
+- ✅ **7.2** Audio della pagina nel mixer (process tap).
+- ✅ **7.3** Sezione (blocco o rettangolo): motore, CLI, opzione del contributo, inspector.
+- 🌿 **7.4** Scelta sulla pagina dalla UI, margine e colore di sfondo, pagina sempre larga 1920
+  punti (ramo `claude/sezione-pagina-web-9cd68d`).
+- ⬜ **7.5** Prove e unione: siti veri (barre e banner fissi), UI da un altro computer,
+  rettangolo scelto e mandato in onda, sezione a 4K.
 
-**Stato: fatti i due passi** (disegno, motore, CLI; poi server e UI). Il ritardo al cambio di
-slide è ridotto, non sparito (vedi sotto).
-- *Server e UI:* comandi `turn` e `page` sul deck in onda, con una coda loro (un cue lento
-  non li ferma); `playback.slide` dice pagina e totale a tutti i client. All'import ogni
-  pagina ha la sua miniatura (`thumbs/<id>/<n>.jpg`). La griglia sta sotto i monitor e
-  segue quello che è in onda; ←/→ e PagSu/PagGiù sfogliano.
-- *Limiti:* un deck pronto parte sempre dalla pagina 1; l'app Tauri non è stata provata
-  con la griglia.
-- *Com'è fatto:* `playout-media` apre il PDF e disegna una pagina alla volta in RGBA; il
-  motore riceve solo frame (trait `Slides` in `playout-core`). Il player di un deck è
-  `appsrc → imagefreeze → intersink`: cue, take, nero e hold sono quelli delle immagini. Un
-  thread del deck disegna l'ultima pagina chiesta e prepara le vicine (2 indietro, 3
-  avanti). All'import si disegnano in piccolo tutte le pagine, per gli avvisi del
-  preflight (font non incorporati, immagini illeggibili).
-- *Da sapere:* le slide non hanno pausa, seek, in/out, loop né volume. Una pagina che non si
-  disegna lascia in onda quella di prima. In nero si può cambiare pagina.
-- *Misure su Mac M2 (13/12/2026, `playout bench deck.pdf`, uscita 2160p50, 0 frame
-  scartati):* avanti, indietro e pressioni ogni 100 ms in ~100–115 ms (massimo 170), cioè la
-  latenza dell'uscita. Salto a una pagina lontana: 150 ms (massimo 170) con 80 foto 4K, 230
-  ms (massimo 460) con 80 slide Keynote con riflessi e ombre. Memoria del processo: ~0,5 GB
-  con le foto; con le slide Keynote ~1,5 GB (massimo 2,1), per il disegno di pagine pesanti.
-  Il disegno da solo, su 80 foto diverse, resta fermo a ~200 MB: non c'è una cache che
-  cresce con il deck.
-- *Da sapere (memoria):* il deck in onda e quello pronto hanno ognuno il suo thread e le sue
-  pagine. Anche l'import pesa: ~1,5 GB con 80 pagine di prova (0,4 GB con 12),
-  probabilmente per la cache di disegno condivisa fra le pagine. Da guardare.
-- *Aperti:* prova con deck esportati da PowerPoint, Canva e Google Slides; Windows; la
-  memoria si può ridurre.
-- *Ritardo fra comando e uscita (ridotto il 14/12/2026):* cambio di slide in uscita, prima →
-  dopo, sul Mac M2: 1080p50 ~100 → ~72 ms, 2160p50 ~123 → ~89 ms, 1080p25 ~180 → ~130 ms,
-  1080p50 con NDI ~157 → ~127 ms. Per take, nero e audio il guadagno è solo quello della
-  pipeline di uscita (80 → 70 ms senza NDI, 140 → 120 ms con NDI). Cosa è cambiato: sorgente nera non live, `processing-deadline` dei sink a 10 ms, blocchi
-  audio di mezzo frame, attesa del combiner NDI dimezzata, `imagefreeze` dei deck live.
-  I margini di compositor e audio del program restano quelli di prima.
-- *Da sapere (ritardo):* si può scendere ancora (provato ~35 ms senza NDI) togliendo il
-  margine al compositor e al mixer audio, ma con la CPU carica in 4K l'audio scatta. Con NDI
-  il grosso resta in `ndisinkcombiner`, che tiene un frame per unirlo al suo audio. Le prove
-  di tenuta sono di 10 s per volta (8 di fila pulite in 4K sotto carico): non per ore, né
-  su Windows. Finestra in 4K (frame persi non peggio di prima) e audio ricevuto via NDI
-  (buchi non peggio di prima) controllati sul Mac.
+**Pagina pulita e affidabile**
+- ⬜ **7.6** Nascondere elementi con un clic, zoom, CSS personalizzato.
+- ⬜ **7.7** Banner cookie e blocco pubblicità (crate `adblock`).
+- ⬜ **7.8** Profilo per progetto: login fatto prima, cookie salvati nel progetto.
+- ⬜ **7.9** Live, istantanea, o live con istantanea di riserva se cade la rete.
+- ⬜ Scroll morbido, autoscroll e ricarica in onda: insieme al controllo remoto (7b.4).
 
-### Fase 7 — Pagine web e YouTube
-- `playout-web`: webview di sistema in una finestra dedicata alla risoluzione d'uscita
-  (1080p/4K), catturata e passata al motore, con l'audio della pagina nel mixer (quindi su
-  NDI e su scheda fisica). Nessuna barra, cursore o scrollbar.
-- **Selettore di sezione** nella UI (ruolo Contenuti):
-  - *Modalità elemento*: passando il mouse sulla pagina si evidenziano i blocchi (come
-    l'ispettore del browser) e un clic sceglie quello da mostrare. In onda va solo
-    quell'elemento, scalato a tutto schermo, con sfondo e margini a scelta. Salviamo un
-    selettore CSS, così la scelta regge anche se la pagina si sposta un po'.
-  - *Modalità rettangolo*: si disegna un riquadro su una larghezza di pagina fissata, che
-    viene ritagliato e scalato.
-  - Più sezioni della stessa pagina diventano più contributi (es. tabella e grafico).
-- **Pulizia della pagina**: blocco della pubblicità (crate `adblock`), chiusura dei banner
-  cookie, elementi da nascondere con un clic, zoom, CSS personalizzato.
-- **Live o istantanea**, per ogni pagina: *Live*, *Istantanea* (catturata in preparazione,
-  funziona senza rete) oppure *Live con fallback* sull'istantanea se la rete cade.
-- **Profilo persistente per progetto**: l'operatore fa il login prima (es. dashboard
-  privati) e i cookie restano salvati nel progetto.
-- In onda: scroll morbido da operatore o clicker, autoscroll a velocità impostata, refresh.
-- **YouTube / Vimeo**:
-  - Player embed ufficiale dentro una pagina interna, senza controlli né overlay, comandato
-    dai nostri TAKE/PAUSA/SEEK/volume.
-  - In pausa congeliamo noi l'ultimo frame, così non compaiono i "video suggeriti".
-  - Preflight: verifica che il video sia incorporabile, durata, miniatura, avviso se il video
-    può mostrare pubblicità (in embed non si possono togliere).
-  - *Da decidere:* import offline (scaricare prima il video, solo per contenuti di cui si
-    hanno i diritti), così diventa un normale contributo video senza bisogno di rete.
-- ✅ *Fatto quando:* una sezione di una pagina e un video YouTube vanno in onda puliti, con
-  audio e senza alcun elemento del browser, sia a 1080p sia in 4K.
-- *Passo 1 (primo giro, solo Mac, video e audio):* una pagina web si porta in onda dalla CLI con
-  `load https://…`, e dal progetto: `MediaKind::Web` (nessun file, `source` = indirizzo),
-  comando `add_web`, campo «Aggiungi pagina» nella libreria della UI; `playout serve` dà al
-  server l'host web della CLI (`Server::set_web_host`). Il motore riceve frame da una `LiveSource` (`playout-engine`), la CLI
-  apre la finestra nello stesso loop dell'uscita e la cattura con ScreenCaptureKit
-  (`apps/playout-cli/src/web.rs`). Provato con una pagina vera: cue, take, stop e chiusura
-  della finestra. Limiti noti:
-  - una sola finestra web alla volta: mettere in cue una seconda pagina mentre un'altra è
-    pronta o in onda dà un errore, finché la prima non esce;
-  - audio (Mac): il process tap di Core Audio ascolta i processi di WebKit e li toglie dalle
-    casse (`MutedWhenTapped`); il tono di prova a -20 dBFS di picco arriva nel program a
-    -23 dBFS RMS, quindi la calibrazione era a posto (il -47 della Fase 0 era una misura
-    sbagliata). Il tap parte appena un processo della pagina ha un oggetto audio e si
-    riprova ogni mezzo secondo. Il volume del contributo non si applica alle pagine al cue
-    (si regola in onda con `vol`); prima che il tap parta la pagina può farsi sentire per un
-    attimo dalle casse; su Windows l'audio non c'è;
-  - ScreenCaptureKit manda ~48 fps su uno schermo a 60 Hz, l'uscita è a 50: ogni tanto un
-    frame è ripetuto (piccolo scatto, da misurare);
-  - a 4K (2160p50) la finestra web è più grande dello schermo del portatile, ma la cattura
-    ha tutti e quattro gli angoli (provato con una pagina con quattro riquadri);
-  - sezione di pagina (passo 1): `load <url> sel=<css>` o `load <url> rect=x,y,l,a` mostra
-    solo un blocco o un rettangolo, scalato a tutto schermo con `transform` + `clip-path`
-    (testo nitido, la pagina resta viva); un blocco che cambia misura viene reinquadrato; se
-    il selettore non trova niente va in onda la pagina intera. Provato nel browser dell'app
-    (anche blocco che cresce) e nella finestra vera (elemento, rettangolo, selettore
-    assente). Una finestra web coperta da un'altra app non viene disegnata da WebKit: la
-    cattura esce nera. Non usare `with_background_color` sulla webview: la rende trasparente e
-    la cattura esce nera. Da provare ancora: siti con elementi fissi (barre, banner);
-  - sezione di pagina (passo 2): la sezione è un'opzione del contributo (`Item.section`,
-    `SetItem.section`, validata dal server) e arriva all'host al cue; nell'inspector, per le
-    pagine web, «Parte della pagina» (intera / blocco con selettore / rettangolo). Provato
-    dalla UI: salvata nel progetto, cue e take mostrano il blocco nel monitor del program.
-    Corretto un difetto emerso qui: con `playout serve` (che ha anche l'anteprima, quindi più
-    carico) la pagina a volte non veniva mai disegnata e il program restava scuro. WebKit
-    decideva che la finestra, sempre sotto le altre, era coperta: l'occlusione si disattivava
-    dopo l'inizio del caricamento. Ora si disattiva prima, e poi si carica la pagina (6 prove
-    su 6 buone; prima 3 su 3 fallivano al primo cue);
-  - la barra di scorrimento della pagina è nascosta (script di inizializzazione); la pagina
-    resta scorrevole. Una volta la pagina era scesa da sola: non si è più ripetuto, e una
-    pagina alta con un registro di scroll, rotella e tasti non ha visto nessun evento;
-  - l'indirizzo viaggia al posto del percorso negli eventi del canale (`Event::Cued`,
-    `Taken`…): scorciatoia da togliere con un tipo di percorso vero;
-  - Tauri e Windows rispondono «non ancora supportato».
+**Video in rete**
+- ⬜ **7.10** YouTube: player embed senza controlli, comandato da TAKE/PAUSA/SEEK/volume;
+  in pausa si congela l'ultimo frame (niente «video suggeriti»).
+- ⬜ **7.11** Preflight del video (incorporabile, durata, miniatura, avviso pubblicità) e Vimeo.
+- Da decidere: scaricare prima il video (solo con i diritti) e usarlo come clip normale.
+
+### Fase 7b — Controllo delle pagine web dalla regia
+
+Oggi dalla regia si fa cue, take, stop e si sceglie la sezione; la pagina non si tocca.
+
+- ⬜ **7b.1** Prova: bastano i clic finti via JavaScript (video con audio, riquadri di altri
+  siti) o servono eventi veri di macOS sulla webview?
+- ⬜ **7b.2** Clic e scorrimento su una pagina **pronta** (banner cookie, schede).
+- ⬜ **7b.3** Tastiera e testo (login).
+- ⬜ **7b.4** Controllo della pagina **in onda**: scorrere, autoscroll, ricarica, play/pausa.
+- ⬜ **7b.5** Regole: chi controlla con più operatori, controllo durante un take, conferma
+  in onda.
+- 🎯 *Fatta quando:* da un altro computer si chiude un banner su una pagina pronta e si scorre
+  una pagina in onda.
+
+## Difetti
+
+### F1 — Pagine web
+- 🐞 **F1.1** Finestra web coperta o su un altro Space: la pagina non si disegna e il program
+  esce scuro, senza avvisi. Serve almeno un allarme in regia; meglio se non può succedere.
+- 🐞 **F1.2** Il volume del contributo non si applica alle pagine al cue.
+- 🐞 **F1.3** Prima che il process tap parta, la pagina si può sentire per un attimo dalle casse.
+- 🐞 **F1.4** ~48 frame/s su uscita a 50: ogni tanto un frame ripetuto (prima misurare).
+- 🐞 **F1.5** L'indirizzo viaggia al posto del percorso negli eventi del canale: serve un tipo.
+- 🔍 Da tenere d'occhio: program scuro al cue (corretto, provato solo poche volte); pagina
+  scesa da sola una volta (non riprodotto).
+
+### F2 — Regia e UI
+- 🐞 **F2.1** UI ferma su «Collego il server…» al primo caricamento (visto, causa non trovata).
+- 🐞 **F2.2** «PRONTO» comparso solo dopo aver ricaricato la pagina (visto una volta).
+- 🐞 **F2.3** Anteprima del contributo pronto: oggi c'è solo la miniatura.
+- 🐞 **F2.4** Nell'app Tauri gli schermi su macOS sono solo numeri.
+- 🐞 **F2.5** Dalla UI non si cambia il volume della clip **in onda**: il comando `volume` c'è
+  nel server, ma nessun cursore lo usa (il volume del contributo vale dal prossimo cue).
+- 🐞 **F2.6** Il volume generale (master) si regola solo da `playout run`: né server né UI.
+
+### F3 — Slide
+- 🐞 **F3.1** Memoria alta: fino a ~2 GB con slide pesanti, ~1,5 GB all'import.
+- 🐞 **F3.2** Un deck pronto riparte sempre da pagina 1.
+- 🐞 **F3.3** Griglia mai provata nell'app Tauri.
+- 🔍 Provare deck veri esportati da PowerPoint, Canva e Google Slides.
+
+### F4 — Uscita e tempi
+- 🐞 **F4.1** Ritardo comando → uscita ancora ~70–90 ms (~120–140 con NDI).
+- 🐞 **F4.2** Formati 29,97 e 59,94 richiesti ma non gestiti.
+- 🔍 Fullscreen su schermo HDMI esterno, scheda multicanale, allineamento scheda/NDI in sala,
+  prova lunga (ore, non 10 secondi).
+
+### W — Windows
+Compila e passa i test in CI, ma non è mai stato provato su una macchina vera.
+- ⬜ **W.1** Motore e finestra d'uscita. **W.2** NDI e audio (`wasapi2sink`).
+- ⬜ **W.3** Server, UI e app. **W.4** Pagine web: cattura, audio, sezione (oggi «non
+  supportato»).
+
+### A — App desktop
+- ⬜ **A.1** Pagine web nell'app Tauri (oggi «non supportato»).
+- ⬜ **A.2** Provare l'app su Mac con slide e pagine web, dall'inizio alla fine.
+
+## Fasi successive
 
 ### Fase 8 — Clicker e monitor di confidenza
-- **Clicker**: i telecomandi emulano tastiera (PageUp/PageDown, frecce, B, F5, Esc). Il
-  clicker si può collegare in due punti:
-  1. sul PC del leggio, dove la pagina del monitor di confidenza cattura i tasti e li invia
-     al server (scelta consigliata, nessun permesso di sistema);
-  2. sulla macchina di playout, con un listener globale dei tasti (Accessibilità su macOS),
-     attivabile solo quando il contributo corrente è un deck.
-- Regole: il clicker comanda solo le slide del relatore in onda, e la regia lo può bloccare.
-- **Monitor di confidenza**: pagina web/uscita dedicata con slide corrente e successiva,
-  timer dell'intervento (con soglie colore), orologio, note e messaggi dalla regia.
-- ✅ *Fatto quando:* il relatore avanza con il clicker e vede la slide successiva e il tempo.
+- ⬜ **8.1** Pagina del monitor di confidenza: slide corrente e successiva, orologio.
+- ⬜ **8.2** Clicker dal PC del leggio: la pagina cattura i tasti (PagSu/PagGiù, frecce, B) e li
+  manda al server. Comanda solo il relatore in onda; la regia può bloccarlo.
+- ⬜ **8.3** Timer dell'intervento con soglie colore, note, messaggi dalla regia.
+- ⬜ **8.4** Se serve: clicker sulla macchina di playout (tasti globali, permesso
+  Accessibilità).
+- 🎯 *Fatta quando:* il relatore avanza con il clicker e vede la slide successiva e il tempo.
 
 ### Fase 9 — Integrazione OBS
-- `playout-obs` con `obws`: connessione, scelta della scena "contributi", cambio scena
-  automatico al TAKE e a fine contributo, **tally** (bordo rosso nella UI quando la nostra
-  sorgente è in program), stato della connessione.
-- ✅ *Fatto quando:* TAKE di un video → OBS passa alla scena; a fine video → torna alla camera.
+- ⬜ **9.1** `playout-obs` con `obws`: connessione e stato.
+- ⬜ **9.2** Cambio scena al TAKE e a fine contributo.
+- ⬜ **9.3** Tally: bordo rosso nella UI quando la sorgente è in program.
+- 🎯 *Fatta quando:* TAKE di un video → OBS passa alla scena; a fine video torna alla camera.
 
 ### Fase 10 — Multi-operatore e multi-sala
-- Ruoli: **Regia** (on air), **Contenuti** (ingest, preparazione rundown), **Slide/Relatore**
-  (solo navigazione), **Sola lettura**.
-- Lock sugli elementi in onda (non si possono modificare o cancellare), log delle azioni con
-  autore.
-- Upload dei media da remoto verso la macchina della sala; discovery delle sale in LAN (mDNS).
-- ✅ *Fatto quando:* tre operatori su tre PC lavorano sulla stessa sala senza conflitti.
+- ⬜ **10.1** Autenticazione (oggi con `--lan` chiunque in rete comanda).
+- ⬜ **10.2** Ruoli: Regia, Contenuti, Slide/Relatore, Sola lettura.
+- ⬜ **10.3** Lock sugli elementi in onda e registro delle azioni con autore.
+- ⬜ **10.4** Upload da remoto e scoperta delle sale in LAN (mDNS).
+- 🎯 *Fatta quando:* tre operatori su tre PC lavorano sulla stessa sala senza conflitti.
 
 ### Fase 11 — Grafiche
-- Template di lower third, titolo panel, "prossimo intervento", logo/bug, con campi legati
-  ai dati del relatore.
-- Animazioni in/out, uscita con alpha (NDI dedicato) e/o composite sul program.
-- Editor semplice dei template (colori, font, posizione) per evento.
-- ✅ *Fatto quando:* al TAKE di un relatore il lower third si popola e va in onda con alpha in OBS.
+- ⬜ **11.1** Prova: renderer Rust o template HTML con la cattura della Fase 7?
+- ⬜ **11.2** Lower third dai dati del relatore, con alpha (NDI dedicato e/o sul program).
+- ⬜ **11.3** Animazioni, titolo panel, «prossimo intervento», logo.
+- ⬜ **11.4** Editor semplice dei template.
+- 🎯 *Fatta quando:* al TAKE di un relatore il lower third si popola e va in onda in OBS.
 
 ### Fase 12 — Uscite e controlli aggiuntivi
-- Syphon (macOS) / Spout (Windows) per latenza zero sulla stessa macchina.
-- DeckLink SDI/HDMI (fill + key per ATEM).
-- Integrazione Bitfocus Companion / Stream Deck (HTTP/OSC).
+- ⬜ **12.1** Companion / Stream Deck (HTTP/OSC).
+- ⬜ **12.2** Syphon (macOS) e Spout (Windows).
+- ⬜ **12.3** DeckLink SDI/HDMI (fill + key).
 
 ### Fase 13 — Affidabilità e rilascio
-- Stress test (4K per ore, deck enormi, riconnessioni), watchdog del motore, recovery dello stato.
-- Installer firmati (macOS notarizzato, Windows MSI) con verifica delle dipendenze
-  (GStreamer, NDI runtime).
-- Manuale operatore.
+- ⬜ **13.1** Stress test: 4K per ore, deck enormi, riconnessioni.
+- ⬜ **13.2** Watchdog del motore e ripresa dello stato.
+- ⬜ **13.3** Installer firmati con verifica di GStreamer e NDI.
+- ⬜ **13.4** Manuale operatore.
 
 ### Fase 14 — PPTX e Keynote *(per ultima)*
-- Conversione PPTX/Keynote → PDF e schermata di revisione.
-- Video dentro i deck: estratti come contributi collegati.
-- ✅ *Fatto quando:* un PPTX e un Keynote con video vanno in onda dopo la revisione.
+- ⬜ **14.1** Conversione in PDF e schermata di revisione.
+- ⬜ **14.2** Video dentro i deck come contributi collegati.
+- 🎯 *Fatta quando:* un PPTX e un Keynote con video vanno in onda dopo la revisione.
 
 ## Rischi noti
 
