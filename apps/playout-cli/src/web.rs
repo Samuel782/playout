@@ -139,7 +139,6 @@ fn build(
         builder = builder.with_initialization_script(playout_web::section::script(section));
     }
     let webview = builder
-        .with_url(url)
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, PageLoadEvent::Finished) {
                 let _ = loaded.send_event(Ui::WebLoaded(id));
@@ -147,7 +146,11 @@ fn build(
         })
         .build(&window)
         .context("apertura della pagina")?;
+    // Prima l'occlusione, poi la pagina: se WebKit comincia a caricare con il rilevamento
+    // ancora attivo può decidere che la finestra (sempre sotto le altre) è coperta e non
+    // disegnare più, senza errori. Con il carico del programma succedeva a volte.
     playout_web::prepare_output_webview(&webview);
+    webview.load_url(url).context("caricamento della pagina")?;
     Ok((window, webview))
 }
 

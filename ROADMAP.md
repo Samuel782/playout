@@ -364,9 +364,11 @@ slide è ridotto, non sparito (vedi sotto).
     `SetItem.section`, validata dal server) e arriva all'host al cue; nell'inspector, per le
     pagine web, «Parte della pagina» (intera / blocco con selettore / rettangolo). Provato
     dalla UI: salvata nel progetto, cue e take mostrano il blocco nel monitor del program.
-    DIFETTO NOTO, da capire: con `playout serve` il primo cue di una pagina dopo l'avvio
-    esce scuro nel program (anche senza sezione); il secondo va bene. Con `playout run` non
-    si vede;
+    Corretto un difetto emerso qui: con `playout serve` (che ha anche l'anteprima, quindi più
+    carico) la pagina a volte non veniva mai disegnata e il program restava scuro. WebKit
+    decideva che la finestra, sempre sotto le altre, era coperta: l'occlusione si disattivava
+    dopo l'inizio del caricamento. Ora si disattiva prima, e poi si carica la pagina (6 prove
+    su 6 buone; prima 3 su 3 fallivano al primo cue);
   - la barra di scorrimento della pagina è nascosta (script di inizializzazione); la pagina
     resta scorrevole. Una volta la pagina era scesa da sola: non si è più ripetuto, e una
     pagina alta con un registro di scroll, rotella e tasti non ha visto nessun evento;
