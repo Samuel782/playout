@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use playout_core::Config;
 use playout_core::config::OutputFormat;
+use playout_core::section::Section;
 use playout_engine::{
     AudioDevice, AudioLevels, Channel, ClipOptions, EndAction, Event, Ndi, OutputTarget, Status,
     VideoProbe, VideoWindow, WebHost,
@@ -118,7 +119,9 @@ const HELP: &str = "\
 Comandi:
   load <file> [black] [vol=0.8]
                         prepara una clip, un'immagine o un PDF (black = nero alla fine)
-  load <https://…>      prepara una pagina web (solo Mac; serve il permesso
+  load <https://…> [sel=<css> | rect=x,y,l,a]
+                        prepara una pagina web, o solo una sua parte: un elemento
+                        (selettore CSS) o un rettangolo (solo Mac; serve il permesso
                         Registrazione schermo)
   next | prev           slide avanti / indietro
   page <n>              salta a una slide
@@ -277,11 +280,41 @@ fn cue(ch: &Channel, file: &Path, options: ClipOptions) -> Result<()> {
     }
 }
 
+/// `https://…`, con in coda `sel=<selettore css>` o `rect=x,y,larghezza,altezza` per
+/// mostrare solo una parte della pagina. Il selettore va fino a fine riga (può avere spazi).
+fn parse_web(what: &str) -> Result<(&str, Option<Section>)> {
+    let what = what.trim();
+    let Some((url, rest)) = what.split_once(char::is_whitespace) else {
+        return Ok((what, None));
+    };
+    let rest = rest.trim();
+    let section = if let Some(selector) = rest.strip_prefix("sel=") {
+        Section::Element {
+            selector: selector.trim().to_owned(),
+        }
+    } else if let Some(r) = rest.strip_prefix("rect=") {
+        let n: Vec<f64> = r
+            .split(',')
+            .map(|v| v.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .context("uso: rect=x,y,larghezza,altezza")?;
+        let [x, y, w, h] = n[..] else {
+            bail!("uso: rect=x,y,larghezza,altezza");
+        };
+        Section::Rect { x, y, w, h }
+    } else {
+        bail!("dopo l'indirizzo: sel=<selettore css> oppure rect=x,y,larghezza,altezza");
+    };
+    section.check()?;
+    Ok((url, Some(section)))
+}
+
 /// Prepara un indirizzo web o un file.
 fn cue_any(ch: &Channel, web: &dyn WebHost, what: &str, options: ClipOptions) -> Result<()> {
     if playout_media::is_web_url(what) {
-        let source = web.source(what)?;
-        ch.install(ch.prepare_live(Path::new(what), source)?);
+        let (url, section) = parse_web(what)?;
+        let source = web.source(url, section)?;
+        ch.install(ch.prepare_live(Path::new(url), source)?);
         Ok(())
     } else {
         cue(ch, Path::new(what), options)
@@ -737,6 +770,36 @@ mod tests {
         assert!(parse_load("c.mp4 vol=9").is_err());
         assert_eq!(parse_channels("3,4").unwrap(), (3, 4));
         assert!(parse_channels("0,1").is_err());
+    }
+
+    #[test]
+    fn indirizzi_con_sezione() {
+        assert_eq!(
+            parse_web("https://a.it/x").unwrap(),
+            ("https://a.it/x", None)
+        );
+        let (u, s) = parse_web("https://a.it/x sel=#grafico .barre").unwrap();
+        assert_eq!(u, "https://a.it/x");
+        assert_eq!(
+            s,
+            Some(Section::Element {
+                selector: "#grafico .barre".into()
+            })
+        );
+        let (_, s) = parse_web("https://a.it rect=0, 100,800,450").unwrap();
+        assert_eq!(
+            s,
+            Some(Section::Rect {
+                x: 0.0,
+                y: 100.0,
+                w: 800.0,
+                h: 450.0
+            })
+        );
+        assert!(parse_web("https://a.it rect=1,2,3").is_err());
+        assert!(parse_web("https://a.it rect=0,0,0,5").is_err());
+        assert!(parse_web("https://a.it sel=").is_err());
+        assert!(parse_web("https://a.it altro").is_err());
     }
 
     #[test]

@@ -130,7 +130,11 @@ impl LiveSource for GraySource {
 }
 
 impl WebHost for FakeWeb {
-    fn source(&self, _url: &str) -> anyhow::Result<Box<dyn LiveSource>> {
+    fn source(
+        &self,
+        _url: &str,
+        _section: Option<playout_core::section::Section>,
+    ) -> anyhow::Result<Box<dyn LiveSource>> {
         Ok(Box::new(GraySource))
     }
 }

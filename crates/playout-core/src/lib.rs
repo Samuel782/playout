@@ -5,6 +5,7 @@ pub mod config;
 pub mod logging;
 pub mod preflight;
 pub mod project;
+pub mod section;
 pub mod slides;
 
 pub use config::Config;

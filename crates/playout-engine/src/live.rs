@@ -23,6 +23,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use gst::prelude::*;
 use gstreamer as gst;
 use playout_core::config::OutputFormat;
+use playout_core::section::Section;
 
 use crate::lock;
 use crate::output::{AUDIO_CAPS, audio_producer, raw_caps};
@@ -45,9 +46,9 @@ pub trait LiveSource: Send {
 
 /// Chi sa aprire una pagina web come sorgente live (la finestra e la cattura stanno nel
 /// programma che ospita il motore: CLI o app). `source` torna subito; la pagina si apre
-/// quando il motore avvia la sorgente.
+/// quando il motore avvia la sorgente. Con `section` si mostra solo quella parte.
 pub trait WebHost: Send + Sync {
-    fn source(&self, url: &str) -> Result<Box<dyn LiveSource>>;
+    fn source(&self, url: &str, section: Option<Section>) -> Result<Box<dyn LiveSource>>;
 }
 
 #[derive(Default)]

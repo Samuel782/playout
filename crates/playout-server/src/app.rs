@@ -366,7 +366,8 @@ impl App {
             .web
             .get()
             .context("le pagine web non sono ancora supportate in questa app")?;
-        self.channel.prepare_live(Path::new(url), host.source(url)?)
+        self.channel
+            .prepare_live(Path::new(url), host.source(url, None)?)
     }
 
     /// Mette il contributo preparato fra i pronti, se il cue è ancora quello giusto.

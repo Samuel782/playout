@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use playout_core::config::OutputFormat;
+use playout_core::section::Section;
 use playout_engine::{LiveFeed, LiveSource, WebHost};
 use playout_web::capture::{Capture, CaptureConfig, CaptureTarget, FrameSink, VideoFrame};
 use tao::dpi::PhysicalSize;
@@ -51,6 +52,7 @@ pub enum Ui {
     OpenWeb {
         id: u64,
         url: String,
+        section: Option<Section>,
         reply: Sender<Result<CaptureTarget, String>>,
     },
     /// La pagina `id` ha finito di caricarsi.
@@ -77,7 +79,13 @@ pub fn open_web(
     size: (u32, u32),
     request: Ui,
 ) {
-    let Ui::OpenWeb { id, url, reply } = request else {
+    let Ui::OpenWeb {
+        id,
+        url,
+        section,
+        reply,
+    } = request
+    else {
         return;
     };
     if slot.is_some() {
@@ -86,7 +94,7 @@ pub fn open_web(
         ));
         return;
     }
-    match build(target, proxy, id, &url, size) {
+    match build(target, proxy, id, &url, section.as_ref(), size) {
         Ok((window, webview)) => {
             *slot = Some(WebSlot {
                 id,
@@ -106,6 +114,7 @@ fn build(
     proxy: &EventLoopProxy<Ui>,
     id: u64,
     url: &str,
+    section: Option<&Section>,
     (width, height): (u32, u32),
 ) -> Result<(Window, WebView)> {
     // Sotto le altre finestre e senza rubare il fuoco: la pagina deve restare sullo
@@ -122,10 +131,14 @@ fn build(
     // In pixel, dopo che la finestra ha preso il suo schermo.
     window.set_inner_size(PhysicalSize::new(width, height));
     let loaded = proxy.clone();
-    let webview = WebViewBuilder::new()
+    let mut builder = WebViewBuilder::new()
         .with_autoplay(true)
         // Nessuna barra di scorrimento nell'uscita.
-        .with_initialization_script(HIDE_SCROLLBARS)
+        .with_initialization_script(HIDE_SCROLLBARS);
+    if let Some(section) = section {
+        builder = builder.with_initialization_script(playout_web::section::script(section));
+    }
+    let webview = builder
         .with_url(url)
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, PageLoadEvent::Finished) {
@@ -174,9 +187,12 @@ impl Host {
 }
 
 impl WebHost for Host {
-    fn source(&self, url: &str) -> Result<Box<dyn LiveSource>> {
+    fn source(&self, url: &str, section: Option<Section>) -> Result<Box<dyn LiveSource>> {
         if !playout_media::is_web_url(url) {
             bail!("indirizzo non valido: serve http:// o https://");
+        }
+        if let Some(s) = &section {
+            s.check()?;
         }
         if !cfg!(target_os = "macos") {
             bail!("le pagine web non sono ancora supportate su questo sistema");
@@ -186,6 +202,7 @@ impl WebHost for Host {
             proxy,
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             url: url.to_owned(),
+            section,
             format: self.format,
             opened: false,
             capture: None,
@@ -197,6 +214,7 @@ struct WebSource {
     proxy: EventLoopProxy<Ui>,
     id: u64,
     url: String,
+    section: Option<Section>,
     format: OutputFormat,
     /// Si è chiesto di aprire la finestra: alla fine va chiusa.
     opened: bool,
@@ -215,6 +233,7 @@ impl LiveSource for WebSource {
             .send_event(Ui::OpenWeb {
                 id: self.id,
                 url: self.url.clone(),
+                section: self.section.clone(),
                 reply,
             })
             .map_err(|_| anyhow!("il programma si sta chiudendo"))?;

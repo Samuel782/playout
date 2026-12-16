@@ -8,6 +8,7 @@
 //! Fase 0: solo la cattura e le statistiche, usate dal prototipo `examples/webcap.rs`.
 
 pub mod capture;
+pub mod section;
 pub mod stats;
 
 #[cfg(target_os = "macos")]

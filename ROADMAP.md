@@ -352,6 +352,14 @@ slide è ridotto, non sparito (vedi sotto).
     frame è ripetuto (piccolo scatto, da misurare);
   - a 4K (2160p50) la finestra web è più grande dello schermo del portatile, ma la cattura
     ha tutti e quattro gli angoli (provato con una pagina con quattro riquadri);
+  - sezione di pagina (passo 1): `load <url> sel=<css>` o `load <url> rect=x,y,l,a` mostra
+    solo un blocco o un rettangolo, scalato a tutto schermo con `transform` + `clip-path`
+    (testo nitido, la pagina resta viva); un blocco che cambia misura viene reinquadrato; se
+    il selettore non trova niente va in onda la pagina intera. Provato nel browser dell'app
+    (anche blocco che cresce) e nella finestra vera (elemento, rettangolo, selettore
+    assente). Una finestra web coperta da un'altra app non viene disegnata da WebKit: la
+    cattura esce nera. Non usare `with_background_color` sulla webview: la rende trasparente e
+    la cattura esce nera. Da provare ancora: siti con elementi fissi (barre, banner);
   - la barra di scorrimento della pagina è nascosta (script di inizializzazione); la pagina
     resta scorrevole. Una volta la pagina era scesa da sola: non si è più ripetuto, e una
     pagina alta con un registro di scroll, rotella e tasti non ha visto nessun evento;

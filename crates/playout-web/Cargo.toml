@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+playout-core.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 wry.workspace = true
 

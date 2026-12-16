@@ -3365,6 +3365,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-screen-capture-kit",
  "playout-core",
+ "serde_json",
  "tao",
  "tracing",
  "windows-capture",
