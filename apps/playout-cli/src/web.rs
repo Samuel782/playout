@@ -26,6 +26,20 @@ use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Window, WindowBuilder};
 use wry::{PageLoadEvent, WebView, WebViewBuilder};
 
+/// Toglie le barre di scorrimento dalla pagina (la pagina resta scorrevole).
+const HIDE_SCROLLBARS: &str = r#"
+(() => {
+  const css = 'html{scrollbar-width:none}::-webkit-scrollbar{display:none}';
+  const add = () => {
+    const el = document.createElement('style');
+    el.textContent = css;
+    (document.head || document.documentElement).appendChild(el);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', add);
+  else add();
+})();
+"#;
+
 /// Quanto si aspetta che la pagina si carichi.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -110,6 +124,8 @@ fn build(
     let loaded = proxy.clone();
     let webview = WebViewBuilder::new()
         .with_autoplay(true)
+        // Nessuna barra di scorrimento nell'uscita.
+        .with_initialization_script(HIDE_SCROLLBARS)
         .with_url(url)
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, PageLoadEvent::Finished) {

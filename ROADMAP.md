@@ -350,8 +350,11 @@ slide è ridotto, non sparito (vedi sotto).
     attimo dalle casse; su Windows l'audio non c'è;
   - ScreenCaptureKit manda ~48 fps su uno schermo a 60 Hz, l'uscita è a 50: ogni tanto un
     frame è ripetuto (piccolo scatto, da misurare);
-  - la finestra web a 4K è più grande dello schermo: da provare;
-  - nella prova la pagina è scesa da sola verso il fondo: da capire (eventi di scroll?);
+  - a 4K (2160p50) la finestra web è più grande dello schermo del portatile, ma la cattura
+    ha tutti e quattro gli angoli (provato con una pagina con quattro riquadri);
+  - la barra di scorrimento della pagina è nascosta (script di inizializzazione); la pagina
+    resta scorrevole. Una volta la pagina era scesa da sola: non si è più ripetuto, e una
+    pagina alta con un registro di scroll, rotella e tasti non ha visto nessun evento;
   - l'indirizzo viaggia al posto del percorso negli eventi del canale (`Event::Cued`,
     `Taken`…): scorciatoia da togliere con un tipo di percorso vero;
   - Tauri e Windows rispondono «non ancora supportato».
