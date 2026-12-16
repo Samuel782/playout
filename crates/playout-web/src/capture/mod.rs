@@ -54,8 +54,9 @@ impl CaptureTarget {
         {
             use wry::WebViewExtMacOS;
             let _ = window;
-            let mut audio_pids = crate::webkit::helper_pids(webview);
-            audio_pids.push(std::process::id());
+            // Solo i processi di WebKit: con il nostro, `MutedWhenTapped` toglierebbe
+            // dalle casse anche l'uscita del motore.
+            let audio_pids = crate::webkit::helper_pids(webview);
             Ok(Self {
                 window_id: webview.ns_window().windowNumber() as u32,
                 audio_pids,

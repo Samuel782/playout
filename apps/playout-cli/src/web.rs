@@ -109,8 +109,7 @@ fn build(
     window.set_inner_size(PhysicalSize::new(width, height));
     let loaded = proxy.clone();
     let webview = WebViewBuilder::new()
-        // Niente audio finché non c'è la cattura audio: la pagina non parte da sola.
-        .with_autoplay(false)
+        .with_autoplay(true)
         .with_url(url)
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, PageLoadEvent::Finished) {
@@ -189,6 +188,10 @@ struct WebSource {
 }
 
 impl LiveSource for WebSource {
+    fn has_audio(&self) -> bool {
+        true
+    }
+
     fn start(&mut self, feed: LiveFeed) -> Result<()> {
         let (reply, answer) = mpsc::channel();
         self.opened = true;
@@ -207,7 +210,7 @@ impl LiveSource for WebSource {
             width: self.format.width,
             height: self.format.height,
             fps: self.format.fps,
-            audio: false,
+            audio: true,
         };
         let capture = Capture::start(&target, config, Arc::new(Feed(feed)))
             .context("cattura della pagina (serve il permesso Registrazione schermo)")?;
@@ -234,5 +237,9 @@ impl FrameSink for Feed {
     fn on_video(&self, frame: &VideoFrame<'_>) {
         self.0
             .push_bgra(frame.width, frame.height, frame.stride, frame.data);
+    }
+
+    fn on_audio(&self, samples: &[f32], channels: u32, rate: u32) {
+        self.0.push_audio(samples, channels, rate);
     }
 }

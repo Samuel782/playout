@@ -24,9 +24,59 @@ use objc2_screen_capture_kit::{
 use super::macos_tap::ProcessTap;
 use super::{CaptureConfig, CaptureTarget, FrameSink, VideoFrame};
 
+/// Il tap audio parte quando la pagina comincia a suonare: un processo che non ha mai
+/// suonato non ha ancora un oggetto audio da ascoltare, e una pagina può cominciare ore
+/// dopo il caricamento (un video dopo il clic su play). Un thread riprova ogni mezzo
+/// secondo; il tap vive e muore nel suo thread.
+struct LazyTap {
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LazyTap {
+    fn start(pids: Vec<u32>, sink: Arc<dyn FrameSink>) -> Self {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("web-audio-tap".into())
+            .spawn(move || {
+                let tap = loop {
+                    match ProcessTap::start(&pids, sink.clone()) {
+                        Ok(Some(tap)) => break tap,
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!("audio della pagina non catturato: {e:#}");
+                            return;
+                        }
+                    }
+                    // Un invio o la chiusura del canale fermano l'attesa.
+                    if !matches!(
+                        stopped.recv_timeout(Duration::from_millis(500)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
+                };
+                tracing::info!("audio della pagina catturato");
+                let _ = stopped.recv();
+                drop(tap);
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for LazyTap {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub struct MacCapture {
     video: Retained<SCStream>,
-    audio: Option<ProcessTap>,
+    audio: Option<LazyTap>,
     // Tenuti vivi per tutta la durata della cattura.
     _output: Retained<StreamOutput>,
     _queue: DispatchRetained<DispatchQueue>,
@@ -204,15 +254,9 @@ impl MacCapture {
 
         // Audio: WebKit suona dai suoi processi ausiliari, che ScreenCaptureKit non vede.
         // Lo prendiamo con un process tap di Core Audio.
-        let audio = if config.audio {
-            let tap = ProcessTap::start(&target.audio_pids, sink)?;
-            if tap.is_none() {
-                tracing::warn!("nessun processo della webview sta suonando: audio non catturato");
-            }
-            tap
-        } else {
-            None
-        };
+        let audio = config
+            .audio
+            .then(|| LazyTap::start(target.audio_pids.clone(), sink));
 
         tracing::info!(
             window_id = target.window_id,

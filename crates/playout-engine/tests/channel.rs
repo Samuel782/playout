@@ -636,6 +636,8 @@ struct Gray {
     /// Righe con riempimento, come fa la cattura vera.
     padded: bool,
     silent: bool,
+    /// Manda anche un tono a 440 Hz (ampiezza 0,5, stereo, 48 kHz) a pezzi da 10 ms.
+    tone: bool,
 }
 
 impl LiveSource for Gray {
@@ -646,6 +648,30 @@ impl LiveSource for Gray {
         let (level, sending, ended) =
             (self.level.clone(), self.sending.clone(), self.ended.clone());
         let stride = if self.padded { 640 + 64 } else { 640 };
+        if self.tone {
+            let (feed, ended) = (feed.clone(), self.ended.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                let start = Instant::now();
+                loop {
+                    // 480 frame ogni 10 ms, a ritmo di orologio.
+                    let chunk: Vec<f32> = (0..480)
+                        .flat_map(|i| {
+                            let t = (n * 480 + i) as f32 / 48_000.0;
+                            let v = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                            [v, v]
+                        })
+                        .collect();
+                    if !feed.push_audio(&chunk, 2, 48_000) {
+                        break;
+                    }
+                    n += 1;
+                    let due = start + Duration::from_millis(10 * n);
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
+                let _ = ended;
+            });
+        }
         std::thread::spawn(move || {
             // 160×90: più piccolo dell'uscita, deve finire al centro con le bande.
             let mut frame = vec![0u8; stride * 90];
@@ -662,6 +688,10 @@ impl LiveSource for Gray {
         });
         Ok(())
     }
+
+    fn has_audio(&self) -> bool {
+        self.tone
+    }
 }
 
 fn gray(level: u8, padded: bool) -> Gray {
@@ -671,6 +701,7 @@ fn gray(level: u8, padded: bool) -> Gray {
         ended: Arc::default(),
         padded,
         silent: false,
+        tone: false,
     }
 }
 
@@ -748,4 +779,40 @@ fn sorgente_live_senza_frame_e_un_errore() {
         .expect("senza frame deve fallire");
     assert!(format!("{err:#}").contains("non manda immagini"), "{err:#}");
     assert!(t0.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn sorgente_live_con_audio() {
+    let _one = serial();
+    let (ch, _rx, px) = channel();
+    let mut src = gray(130, false);
+    src.tone = true;
+    let ended = src.ended.clone();
+    ch.install(
+        ch.prepare_live(Path::new("https://esempio.test/audio"), Box::new(src))
+            .unwrap(),
+    );
+    settle();
+    assert!(px.rms() < SILENZIO, "il cue non si sente: {}", px.rms());
+
+    ch.take().unwrap();
+    settle();
+    assert!(px.rms() > 0.2, "tono in onda: {}", px.rms());
+    // Il volume della clip agisce anche sul live.
+    ch.set_volume(0.0).unwrap();
+    settle();
+    assert!(px.rms() < SILENZIO, "volume a zero");
+    ch.set_volume(1.0).unwrap();
+    settle();
+    assert!(px.rms() > 0.2, "volume di nuovo a 1: {}", px.rms());
+
+    ch.black().unwrap();
+    settle();
+    assert!(px.rms() < SILENZIO, "nero = silenzio");
+    ch.stop();
+    ch.cue(&media().image, ClipOptions::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

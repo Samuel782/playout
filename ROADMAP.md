@@ -332,7 +332,7 @@ slide è ridotto, non sparito (vedi sotto).
     hanno i diritti), così diventa un normale contributo video senza bisogno di rete.
 - ✅ *Fatto quando:* una sezione di una pagina e un video YouTube vanno in onda puliti, con
   audio e senza alcun elemento del browser, sia a 1080p sia in 4K.
-- *Passo 1 (primo giro, solo Mac, solo video):* una pagina web si porta in onda dalla CLI con
+- *Passo 1 (primo giro, solo Mac, video e audio):* una pagina web si porta in onda dalla CLI con
   `load https://…`, e dal progetto: `MediaKind::Web` (nessun file, `source` = indirizzo),
   comando `add_web`, campo «Aggiungi pagina» nella libreria della UI; `playout serve` dà al
   server l'host web della CLI (`Server::set_web_host`). Il motore riceve frame da una `LiveSource` (`playout-engine`), la CLI
@@ -341,7 +341,13 @@ slide è ridotto, non sparito (vedi sotto).
   della finestra. Limiti noti:
   - una sola finestra web alla volta: mettere in cue una seconda pagina mentre un'altra è
     pronta o in onda dà un errore, finché la prima non esce;
-  - l'audio della pagina non c'è ancora (autoplay spento);
+  - audio (Mac): il process tap di Core Audio ascolta i processi di WebKit e li toglie dalle
+    casse (`MutedWhenTapped`); il tono di prova a -20 dBFS di picco arriva nel program a
+    -23 dBFS RMS, quindi la calibrazione era a posto (il -47 della Fase 0 era una misura
+    sbagliata). Il tap parte appena un processo della pagina ha un oggetto audio e si
+    riprova ogni mezzo secondo. Il volume del contributo non si applica alle pagine al cue
+    (si regola in onda con `vol`); prima che il tap parta la pagina può farsi sentire per un
+    attimo dalle casse; su Windows l'audio non c'è;
   - ScreenCaptureKit manda ~48 fps su uno schermo a 60 Hz, l'uscita è a 50: ogni tanto un
     frame è ripetuto (piccolo scatto, da misurare);
   - la finestra web a 4K è più grande dello schermo: da provare;

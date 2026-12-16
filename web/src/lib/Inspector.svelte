@@ -169,7 +169,7 @@
           {#if deck}
             <dt>Pagine</dt><dd>{m.info.pages}</dd>
           {:else if m.info.kind === "web"}
-            <dt>Tipo</dt><dd>pagina web, solo video (l'audio non c'è ancora)</dd>
+            <dt>Tipo</dt><dd>pagina web (video e audio)</dd>
           {:else}
             {#if v}<dt>Video</dt><dd>{v.width}×{v.height} {v.codec}</dd>{/if}
             {#if m.info.duration_ms != null}<dt>Durata file</dt><dd>{fmt(m.info.duration_ms, true)}</dd>{/if}
