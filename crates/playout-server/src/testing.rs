@@ -113,7 +113,11 @@ pub(crate) fn app(name: &str) -> (Arc<App>, [String; 3]) {
 }
 
 /// Un host web finto: ogni pagina è un grigio che arriva a 30 fps.
-pub(crate) struct FakeWeb;
+#[derive(Default)]
+pub(crate) struct FakeWeb {
+    /// L'ultima sezione chiesta all'host.
+    pub last_section: std::sync::Mutex<Option<Option<playout_core::section::Section>>>,
+}
 
 struct GraySource;
 
@@ -133,8 +137,9 @@ impl WebHost for FakeWeb {
     fn source(
         &self,
         _url: &str,
-        _section: Option<playout_core::section::Section>,
+        section: Option<playout_core::section::Section>,
     ) -> anyhow::Result<Box<dyn LiveSource>> {
+        *self.last_section.lock().unwrap() = Some(section);
         Ok(Box::new(GraySource))
     }
 }

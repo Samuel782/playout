@@ -6,6 +6,7 @@
   import { KIND_NAME, SYMBOL, fmt, hasTimeline, itemDuration, mediaName, parseTime, status } from "./rundown";
   import type { Item } from "./types/Item";
   import type { Panel } from "./types/Panel";
+  import type { Section } from "./types/Section";
   import type { Speaker } from "./types/Speaker";
 
   const row = $derived(ui.selected ? server.rundown.byId.get(ui.selected) : undefined);
@@ -38,7 +39,38 @@
       looping: next.looping ?? false,
       volume: next.volume,
       end_action: next.end_action,
+      section: next.section ?? null,
     });
+  }
+
+  // Sezione di una pagina web. La scelta del tipo si ricorda qui finché non c'è un
+  // selettore da salvare (un selettore vuoto il server lo rifiuta).
+  let picked = $state<{ id: string; kind: "none" | "element" | "rect" } | null>(null);
+  const sectionKind = $derived(
+    it && picked?.id === it.id ? picked.kind : (it?.section?.kind ?? "none"),
+  );
+
+  function pickSection(i: Item, kind: string) {
+    picked = { id: i.id, kind: kind as "none" | "element" | "rect" };
+    if (kind === "none") setItem(i, { section: undefined });
+    else if (kind === "rect") setItem(i, { section: { kind: "rect", x: 0, y: 0, w: 1920, h: 1080 } });
+    else if (i.section?.kind !== "element") setItem(i, { section: undefined });
+  }
+
+  function setSelector(i: Item, input: HTMLInputElement) {
+    const selector = input.value.trim();
+    setItem(i, { section: selector ? { kind: "element", selector } : undefined });
+  }
+
+  function setRect(i: Item, field: "x" | "y" | "w" | "h", input: HTMLInputElement) {
+    const cur = i.section?.kind === "rect" ? i.section : { kind: "rect" as const, x: 0, y: 0, w: 1920, h: 1080 };
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) {
+      server.notify("Numero non valido", true);
+      input.value = String(cur[field]);
+      return;
+    }
+    setItem(i, { section: { ...cur, [field]: value } as Section });
   }
 
   function setTime(i: Item, field: "in_ms" | "out_ms", input: HTMLInputElement) {
@@ -160,6 +192,40 @@
             <option value="black">nero</option>
           </select>
         </label>
+        <p class="muted small">Le modifiche valgono dal prossimo cue.</p>
+      {/if}
+      {#if m?.info?.kind === "web"}
+        <label>
+          Parte della pagina
+          <select value={sectionKind} onchange={(e) => pickSection(it, e.currentTarget.value)}>
+            <option value="none">pagina intera</option>
+            <option value="element">un blocco (selettore CSS)</option>
+            <option value="rect">un rettangolo</option>
+          </select>
+        </label>
+        {#if sectionKind === "element"}
+          <label>
+            Selettore
+            <input
+              placeholder="#grafico, .tabella, main"
+              value={it.section?.kind === "element" ? it.section.selector : ""}
+              onchange={(e) => setSelector(it, e.currentTarget)}
+              onkeydown={blurOnEnter}
+            />
+          </label>
+          <p class="muted small">Se il blocco non si trova va in onda la pagina intera.</p>
+        {:else if sectionKind === "rect" && it.section?.kind === "rect"}
+          {@const r = it.section}
+          <div class="two">
+            <label>X <input type="number" min="0" value={r.x} onchange={(e) => setRect(it, "x", e.currentTarget)} /></label>
+            <label>Y <input type="number" min="0" value={r.y} onchange={(e) => setRect(it, "y", e.currentTarget)} /></label>
+          </div>
+          <div class="two">
+            <label>Larghezza <input type="number" min="1" value={r.w} onchange={(e) => setRect(it, "w", e.currentTarget)} /></label>
+            <label>Altezza <input type="number" min="1" value={r.h} onchange={(e) => setRect(it, "h", e.currentTarget)} /></label>
+          </div>
+          <p class="muted small">In punti della pagina, impaginata alla larghezza dell'uscita.</p>
+        {/if}
         <p class="muted small">Le modifiche valgono dal prossimo cue.</p>
       {/if}
       {#if m?.info}

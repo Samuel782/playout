@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::OutputFormat;
 use crate::preflight::{Level, MediaInfo, Preflight};
+use crate::section::Section;
 
 pub const PROJECT_FILE: &str = "project.json";
 pub const MEDIA_DIR: &str = "media";
@@ -113,6 +114,10 @@ pub struct Item {
     pub volume: f64,
     #[serde(default)]
     pub end_action: EndAction,
+    /// Per una pagina web: mostra solo questa parte invece della pagina intera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub section: Option<Section>,
 }
 
 /// Cosa succede quando la clip finisce.
@@ -422,6 +427,7 @@ impl Project {
             looping: false,
             volume: 1.0,
             end_action: EndAction::Hold,
+            section: None,
         });
         Ok(items.last_mut().expect("appena aggiunto"))
     }
@@ -554,6 +560,9 @@ impl Item {
             && b <= a
         {
             bail!("la fine deve venire dopo l'inizio");
+        }
+        if let Some(section) = &self.section {
+            section.check()?;
         }
         Ok(())
     }

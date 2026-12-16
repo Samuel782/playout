@@ -360,6 +360,13 @@ slide è ridotto, non sparito (vedi sotto).
     assente). Una finestra web coperta da un'altra app non viene disegnata da WebKit: la
     cattura esce nera. Non usare `with_background_color` sulla webview: la rende trasparente e
     la cattura esce nera. Da provare ancora: siti con elementi fissi (barre, banner);
+  - sezione di pagina (passo 2): la sezione è un'opzione del contributo (`Item.section`,
+    `SetItem.section`, validata dal server) e arriva all'host al cue; nell'inspector, per le
+    pagine web, «Parte della pagina» (intera / blocco con selettore / rettangolo). Provato
+    dalla UI: salvata nel progetto, cue e take mostrano il blocco nel monitor del program.
+    DIFETTO NOTO, da capire: con `playout serve` il primo cue di una pagina dopo l'avvio
+    esce scuro nel program (anche senza sezione); il secondo va bene. Con `playout run` non
+    si vede;
   - la barra di scorrimento della pagina è nascosta (script di inizializzazione); la pagina
     resta scorrevole. Una volta la pagina era scesa da sola: non si è più ripetuto, e una
     pagina alta con un registro di scroll, rotella e tasti non ha visto nessun evento;

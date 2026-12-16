@@ -9,6 +9,7 @@
 //! `reply` ai propri comandi. Se un client resta indietro riceve un nuovo `snapshot`.
 
 use playout_core::project::{Id, TimeOfDay};
+use playout_core::section::Section;
 use playout_core::{EndAction, Project};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -116,6 +117,8 @@ pub enum Command {
         looping: bool,
         volume: f64,
         end_action: EndAction,
+        /// Solo per le pagine web: la parte da mostrare (`null` = pagina intera).
+        section: Option<Section>,
     },
     /// Toglie un elemento con il suo contenuto, o un media non usato (anche dal disco).
     Remove {

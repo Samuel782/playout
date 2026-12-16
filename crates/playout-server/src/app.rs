@@ -11,6 +11,7 @@ use axum::extract::ws::Utf8Bytes;
 use playout_core::Project;
 use playout_core::preflight::MediaKind;
 use playout_core::project::{self, Id, Item, Media};
+use playout_core::section::Section;
 use playout_engine::{Channel, ClipOptions, Event, Prepared, WebHost};
 use playout_media::pdf::PdfDeck;
 use tokio::sync::broadcast;
@@ -47,7 +48,7 @@ pub(crate) struct App {
 
 /// Cosa si apre per un cue: una pagina web o un file.
 enum Cueing {
-    Web(String),
+    Web(String, Option<Section>),
     File((PathBuf, ClipOptions, bool)),
 }
 
@@ -219,11 +220,13 @@ impl App {
                 looping,
                 volume,
                 end_action,
+                section,
             } => self
                 .mutate(|p| {
                     let item = p.item_mut(&id)?;
                     (item.in_ms, item.out_ms) = (in_ms, out_ms);
                     (item.looping, item.volume, item.end_action) = (looping, volume, end_action);
+                    item.section = section;
                     item.check()
                 })
                 .map(none),
@@ -325,13 +328,13 @@ impl App {
                 .media(&it.media)
                 .with_context(|| format!("media «{}» non c'è", it.media))?;
             if let Some(url) = media.url() {
-                Cueing::Web(url.to_owned())
+                Cueing::Web(url.to_owned(), it.section.clone())
             } else {
                 Cueing::File(self.file_cue(media, it))
             }
         };
         let prepared = match what {
-            Cueing::Web(url) => self.prepare_web(&url)?,
+            Cueing::Web(url, section) => self.prepare_web(&url, section)?,
             Cueing::File((path, options, slides)) => {
                 if slides {
                     let deck = PdfDeck::open(&path)?;
@@ -361,13 +364,13 @@ impl App {
     }
 
     /// Apre la pagina web `url` come sorgente live. L'indirizzo sta al posto del percorso.
-    fn prepare_web(&self, url: &str) -> Result<Prepared> {
+    fn prepare_web(&self, url: &str, section: Option<Section>) -> Result<Prepared> {
         let host = self
             .web
             .get()
             .context("le pagine web non sono ancora supportate in questa app")?;
         self.channel
-            .prepare_live(Path::new(url), host.source(url, None)?)
+            .prepare_live(Path::new(url), host.source(url, section)?)
     }
 
     /// Mette il contributo preparato fra i pronti, se il cue è ancora quello giusto.
@@ -628,7 +631,7 @@ mod tests {
     #[test]
     fn pagina_web_cue_take_e_stop() {
         let (app, _) = app("web");
-        app.set_web_host(Arc::new(crate::testing::FakeWeb));
+        app.set_web_host(Arc::new(crate::testing::FakeWeb::default()));
         let item = web_item(&app, "https://esempio.test/pagina");
         app.execute(Command::Cue { item: item.clone() }).unwrap();
         assert_eq!(cued(&app), Some(item.clone()));
@@ -642,6 +645,59 @@ mod tests {
         assert!(app.execute(Command::Pause).is_err());
         app.execute(Command::Stop).unwrap();
         assert_eq!(app.state().playback.on_air, None);
+    }
+
+    #[test]
+    fn la_sezione_del_contributo_arriva_all_host() {
+        let (app, _) = app("web-section");
+        let web = Arc::new(crate::testing::FakeWeb::default());
+        app.set_web_host(web.clone());
+        let item = web_item(&app, "https://esempio.test/pagina");
+        let set = |section: Option<Section>| {
+            app.execute(Command::SetItem {
+                item: item.clone(),
+                in_ms: None,
+                out_ms: None,
+                looping: false,
+                volume: 1.0,
+                end_action: playout_core::EndAction::Hold,
+                section,
+            })
+        };
+        // Senza sezione: pagina intera.
+        app.execute(Command::Cue { item: item.clone() }).unwrap();
+        assert_eq!(*web.last_section.lock().unwrap(), Some(None));
+        // Con una sezione: l'host la riceve, e il progetto la tiene.
+        let grafico = Section::Element {
+            selector: "#grafico".into(),
+        };
+        set(Some(grafico.clone())).unwrap();
+        assert_eq!(
+            app.project().item(&item).unwrap().section,
+            Some(grafico.clone())
+        );
+        app.execute(Command::Cue { item: item.clone() }).unwrap();
+        assert_eq!(*web.last_section.lock().unwrap(), Some(Some(grafico)));
+        // Una sezione non valida non si salva.
+        assert!(
+            set(Some(Section::Element {
+                selector: " ".into()
+            }))
+            .is_err()
+        );
+        assert!(
+            set(Some(Section::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 9.0
+            }))
+            .is_err()
+        );
+        assert!(app.project().item(&item).unwrap().section.is_some());
+        // Si toglie con null.
+        set(None).unwrap();
+        assert_eq!(app.project().item(&item).unwrap().section, None);
     }
 
     #[test]
